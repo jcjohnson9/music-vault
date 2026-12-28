@@ -1,6 +1,7 @@
 """Exercise the real window, with the same local-only fixture as the UI contract."""
 from pathlib import Path
 import struct
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,7 @@ from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QImage
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
 
 from music_vault.core.navigation import Route
 from music_vault.ui.media_grid import MediaGridState, MediaRole
@@ -38,11 +40,13 @@ def test_sound_lock_masters_and_windows_frames(qapp):
 
 
 def _until(ready):
-    for _ in range(250):
-        if ready():
-            return
-        QTest.qWait(12)
-    assert ready()
+    # QtTest.qWait in a tight loop can starve the Python catalog worker.
+    # Pump the GUI, then release the GIL. Keep the same three-second budget.
+    deadline = time.monotonic() + 3
+    while not ready():
+        assert time.monotonic() < deadline, "Timed out waiting for the listening room"
+        QApplication.processEvents()
+        time.sleep(.005)
 
 
 def _real_fonts(widget):
@@ -104,7 +108,10 @@ def test_click_cold_credit_then_back_to_filtered_row(isolated_ui_window, column,
     rect = table.visualRect(index)
     assert rect.isValid()
     before = (table.visible_track_ids(), table.verticalScrollBar().value())
-    QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=QPoint(rect.left() + 3, rect.center().y()))
+    point = QPoint(rect.left() + 3, rect.center().y())
+    assert table.indexAt(point) == index
+    assert table.link_at(index, point) == ("artist" if column == 1 else "album")
+    QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=point)
     _until(lambda: window.current_view_kind == kind)
     assert song in table.visible_track_ids()
     assert window.heading.cover.isVisible()
