@@ -6,8 +6,9 @@ close/reopen, application restart, and track changes without restarting or
 changing playback. The `L` shortcut and the original Lyrics control toggle the
 display independently of the auto-hiding transport overlay.
 
-The lyrics panel is a separate overlay directly above the existing playback
-bar. It does not move the centered album, title, artist, or controls.
+The lyrics panel uses the space between the byline and the transport, with
+a side reading area for long plain lyrics on shorter displays. It reclaims
+space after controls fade without moving the album, title or artist.
 Synchronized lyrics show restrained previous/current/next context and follow
 the authoritative player position, including seeks and pauses. Plain lyrics
 are labeled **Unsynced Lyrics** and remain an honestly scrollable text view;

@@ -22,14 +22,12 @@ creates a second player. Closing the main application also closes Party Mode.
   the default and stops the high-frequency visual timer.
 - **Starfield** adds depth-like movement whose speed follows energy while the
   artwork remains fixed.
-- **Aurora** keeps the frequency/equalizer character but uses smoothed attack,
-  release, and continuous wave movement instead of restarting on each beat.
-- **Orb Cluster** rotates a bounded, depth-sorted sphere of shaded translucent
-  orbs behind the fixed album. The cluster breathes over 32 beats and accents a
-  small subset of orbs at seeded four-to-eight-beat intervals.
-- **Fireworks** creates intermittent, bounded album-palette bursts at safe
-  background positions. Particles expand, fall, fade, and expire; this mode has
-  no persistent orb cluster.
+- **Aurora** weaves two light ribbons on opposite sides of the sleeve. Bass
+  and sustained energy open the folds; the crest catches higher frequencies.
+- **Orb Cluster** floats optical glass with reflections of the sleeve. Lenses
+  keep their shape on wide screens and fade as they approach lyrics and text.
+- **Fireworks** sends comets up alternate wings into crowns, then falling
+  embers. Reduced motion omits the launch and limits the bloom.
 - **Pulse** is the only preset that changes album size. Its subtle grow-and-
   return curve spans approximately four beats rather than restarting on every
   detected beat.
@@ -140,6 +138,8 @@ reduces frame rate or particle work only after sustained pressure. Recovery
 requires sustained headroom, preventing rapid quality oscillation. The render
 timer stops when the Party window is hidden or closed; artwork decoding,
 palette extraction, SVG rendering, and disk access are not per-frame work.
+
+See [Party motion](PARTY_MOTION.md) for the graphics and fallback paths.
 
 Use the synthetic review tool from the project root:
 

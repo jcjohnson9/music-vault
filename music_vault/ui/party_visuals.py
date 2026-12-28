@@ -14,7 +14,7 @@ import math
 import random
 from typing import Any, Final
 
-from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QElapsedTimer, QEvent, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -30,7 +30,9 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from music_vault.core.musical_motion import BeatClock, MusicalMotionState
+from music_vault.ui import party_light
 from music_vault.ui.artwork_display import sleeve_pixmap
+from music_vault.ui.sleeve_placeholders import paint_placeholder
 from music_vault.ui.party_palette import (
     ArtworkPalette,
     DEFAULT_PARTY_PALETTE,
@@ -65,7 +67,7 @@ MAX_FIREWORK_BURSTS: Final[int] = 3
 MAX_FIREWORK_TRAIL_POINTS: Final[int] = 14
 MAX_BEAT: Final[float] = 0.88
 MAX_BRIGHTNESS: Final[float] = 0.84
-BASE_ARTWORK_SCALE: Final[float] = 0.30
+BASE_ARTWORK_SCALE: Final[float] = 0.38
 MAX_ORB_SPRITE_CACHE: Final[int] = 192
 MAX_FIREWORK_PROTECTED_RECTS: Final[int] = 8
 
@@ -73,14 +75,19 @@ NormalizedRect = tuple[float, float, float, float]
 
 
 def center_artwork_rect(width: object, height: object) -> QRectF:
-    """Return the locked Batch 9 artwork geometry for layout protection."""
+    """Return the shared sleeve anchor, above the type and transport rails."""
 
     bounded_width = max(1.0, float(width))
     bounded_height = max(1.0, float(height))
     size = max(96.0, min(bounded_width, bounded_height) * BASE_ARTWORK_SCALE)
+    # Keep the same rails even on a scaled laptop. Shrink just the sleeve
+    # when there isn't space for the top, byline, lyric and transport.
+    size = max(80.0, min(size, bounded_height-350))
+    center_y = min(bounded_height*.447, bounded_height-272-size/2)
+    center_y = max(78+size/2, center_y)
     return QRectF(
         (bounded_width - size) / 2.0,
-        (bounded_height - size) / 2.0 - 24.0,
+        center_y - size / 2.0,
         size,
         size,
     )
@@ -120,9 +127,9 @@ class QualityBudget:
 
 
 QUALITY_BUDGETS: Final[dict[str, QualityBudget]] = {
-    "low": QualityBudget(88, 110, 80, 64, 24, 1, 3, 30),
-    "medium": QualityBudget(190, 240, 180, 120, 36, 2, 5, 60),
-    "high": QualityBudget(360, MAX_PARTICLES, 340, MAX_ORBS, 52, 3, 7, 60),
+    "low": QualityBudget(88, 110, 20, 7, 24, 1, 3, 30),
+    "medium": QualityBudget(190, 240, 36, 9, 36, 2, 5, 60),
+    "high": QualityBudget(360, MAX_PARTICLES, 56, 12, 52, 3, 7, 60),
 }
 
 
@@ -160,6 +167,7 @@ class OrbState:
     color_index: int
     color_mix: float
     accent: float
+    lane: int = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +215,8 @@ class VisualFrame:
     active_firework_bursts: int
     quality: str
     reduced_motion: bool
+    light_time: float = 0.0
+    silk_envelope: float = 0.0
 
 
 @dataclass(slots=True)
@@ -502,7 +512,7 @@ class OrbClusterSimulation:
         force_accent: bool = False,
     ) -> tuple[tuple[OrbState, ...], float, tuple[float, float]]:
         bounded_count = max(0, min(MAX_ORBS, int(count)))
-        motion_scale = 0.32 if reduced_motion else 1.0
+        motion_scale = 0.12 if reduced_motion else 1.0
         speed_drive = min(1.15, 0.92 + (_finite_unit(energy) * 0.18))
         self.rotation_y = (self.rotation_y + (delta * 0.20 * speed_drive * motion_scale)) % math.tau
         self.rotation_x = (self.rotation_x + (delta * 0.071 * speed_drive * motion_scale)) % math.tau
@@ -512,7 +522,7 @@ class OrbClusterSimulation:
                 motion.total_beat_count + self._schedule_random.randint(4, 8)
             )
         scheduled_accent = motion.total_beat_count >= self._next_accent_beat
-        if (force_accent or scheduled_accent) and bounded_count:
+        if (force_accent or scheduled_accent and energy > .055) and bounded_count:
             subset_size = max(1, min(8, math.ceil(bounded_count * 0.035)))
             for index in self._accent_random.sample(range(bounded_count), subset_size):
                 self._orbs[index].accent = 1.0
@@ -525,7 +535,7 @@ class OrbClusterSimulation:
         sin_y, cos_y = math.sin(self.rotation_y), math.cos(self.rotation_y)
         sin_x, cos_x = math.sin(self.rotation_x), math.cos(self.rotation_x)
         projected: list[OrbState] = []
-        for orb in self._orbs[:bounded_count]:
+        for lane, orb in enumerate(self._orbs[:bounded_count]):
             orb.accent *= accent_release
             source_x = orb.x * orb.radius
             source_y = orb.y * orb.radius
@@ -551,7 +561,7 @@ class OrbClusterSimulation:
                     opacity=max(0.0, opacity),
                     color_index=orb.color_index,
                     color_mix=orb.color_phase,
-                    accent=orb.accent,
+                    accent=orb.accent, lane=lane,
                 )
             )
         projected.sort(key=lambda orb: orb.depth)
@@ -569,6 +579,12 @@ class FireworksSimulation:
         self._next_burst_id = 1
         self._next_firework_beat: int | None = None
         self._protected_rects: tuple[NormalizedRect, ...] = ()
+        self._unit_x = self._unit_y = 1.0
+
+    def set_viewport(self, width: int, height: int) -> None:
+        """Launch crowns on a common physical radius, even on ultrawide."""
+        w, h = max(1, width), max(1, height)
+        self._unit_x, self._unit_y = min(w, h) / w, min(w, h) / h
 
     @property
     def live_particle_count(self) -> int:
@@ -604,8 +620,12 @@ class FireworksSimulation:
         return max(0, self._next_firework_beat - max(0, int(total_beat_count)))
 
     def _safe_center(self) -> tuple[float, float]:
-        # A composed left/right/upper-stage conversation, not arbitrary flashes.
-        centers = ((0.18, 0.30), (0.82, 0.26), (0.50, 0.12))
+        # Stagger both the lanes and heights across a two-phrase exchange.
+        # Flights stay in the wings rather than crossing the artwork.
+        centers = (
+            (.165, .34), (.786, .234), (.248, .228), (.852, .396),
+            (.190, .275), (.755, .326), (.128, .432), (.824, .291),
+        )
         for offset in range(len(centers)):
             cx, cy = centers[(self._next_burst_id - 1 + offset) % len(centers)]
             x = cx + self._random.uniform(-0.025, 0.025)
@@ -658,14 +678,18 @@ class FireworksSimulation:
         phase_offset = self._random.random() * math.tau
         for index in range(count):
             angle = phase_offset + (math.tau * index / count) + self._random.uniform(-0.10, 0.10)
-            speed = self._random.uniform(0.13, 0.25) * speed_scale
+            # Distinct outer crown, inner heart and hanging willow phrases.
+            speed = (.295, .245, .325)[burst_id % 3]
+            if index % 4 == 0:
+                speed *= .52
+            speed *= self._random.uniform(.83, 1.1) * speed_scale
             self._particles.append(
                 _FireworkParticle(
                     burst_id=burst_id,
                     x=x,
                     y=y,
-                    velocity_x=math.cos(angle) * speed,
-                    velocity_y=math.sin(angle) * speed,
+                    velocity_x=math.cos(angle) * speed * self._unit_x,
+                    velocity_y=math.sin(angle) * speed * self._unit_y,
                     size=self._random.uniform(0.65, 1.25),
                     age=0.0,
                     lifetime=self._random.uniform(1.35, 2.15) * (0.72 if reduced_motion else 1.0),
@@ -714,7 +738,10 @@ class FireworksSimulation:
                 elif self.active_burst_count < max_bursts and self.live_particle_count < max_particles:
                     x, y = self._safe_center()
                     if is_safe_firework_position(x, y, self._protected_rects):
-                        self._launches.append(_FireworkLaunch(self._next_burst_id, x, y))
+                        self._launches.append(_FireworkLaunch(
+                            self._next_burst_id, x, y,
+                            duration=.58 + .21 * (1 - y),
+                        ))
                         self._next_burst_id += 1
                         spawned = True
             if scheduled and beat_count is not None:
@@ -740,19 +767,20 @@ class FireworksSimulation:
                 )
                 continue
             eased = 1.0 - (1.0 - progress) ** 1.45
-            x = launch.x - 0.055 * (1.0 - progress)
+            travel = (.087 if launch.x < .5 else -.087) * self._unit_x
+            x = launch.x - travel * (1 - progress)**1.6
             y = 0.86 + (launch.y - 0.86) * eased
             launch.trail_elapsed += delta
             if launch.trail_elapsed >= 1.0 / 30.0 or not launch.trail:
                 launch.trail.append((x, y))
                 launch.trail_elapsed %= 1.0 / 30.0
             states.append(FireworkParticleState(
-                launch.burst_id, x, y, 0.055 / launch.duration,
-                (launch.y - 0.86) / launch.duration, 0.95, 0.68, 0.76,
+                launch.burst_id, x, y, 1.6*travel*(1-progress)**.6 / launch.duration,
+                1.45*(launch.y - 0.86)*(1-progress)**.45 / launch.duration, 1.22, .68, .76,
                 self._burst_color(launch.burst_id), tuple(launch.trail), "comet",
             ))
         drag = math.exp(-1.05 * delta)
-        gravity = 0.105 if reduced_motion else 0.145
+        gravity = (0.105 if reduced_motion else 0.145) * self._unit_y
         live: list[_FireworkParticle] = []
         for particle in self._particles[:MAX_FIREWORK_PARTICLES]:
             particle.age += delta
@@ -810,7 +838,7 @@ class PartyVisualEngine:
         self.reduced_motion = bool(reduced_motion)
         self.transition_seconds = max(0.30, min(0.70, float(transition_seconds)))
         self._features: object | None = None
-        self._elapsed = 0.0
+        self._elapsed = self._light_time = 0.0
         self._previous_preset: str | None = None
         self._transition_elapsed = self.transition_seconds
         self._album_transition_start = AlbumTransform()
@@ -825,6 +853,8 @@ class PartyVisualEngine:
             "mid": None,
             "high": None,
             "starfield_drive": None,
+            "silk_rise": None,
+            "silk_envelope": None,
         }
         self._beat_accent = 0.0
         self._last_beat_flag = False
@@ -887,6 +917,9 @@ class PartyVisualEngine:
     def set_features(self, snapshot: object | None) -> None:
         self._features = snapshot
 
+    def set_viewport(self, width: int, height: int) -> None:
+        self._fireworks.set_viewport(width, height)
+
     def set_firework_protected_rects(
         self,
         protected_rects: Iterable[tuple[object, object, object, object]] | None,
@@ -928,7 +961,7 @@ class PartyVisualEngine:
     def reset(self) -> None:
         """Return this engine to its deterministic initial simulation state."""
 
-        self._elapsed = 0.0
+        self._elapsed = self._light_time = 0.0
         self._previous_preset = None
         self._transition_elapsed = self.transition_seconds
         self._album_transition_start = AlbumTransform()
@@ -942,6 +975,12 @@ class PartyVisualEngine:
         self._last_beat_timestamp = None
         self._last_frame = None
 
+    def resample_ambient(self) -> None:
+        """Adopt a new non-PCM playback state without inventing elapsed time."""
+        for name in self._smoothed:
+            if not name.startswith("silk_"):
+                self._smoothed[name] = None
+
     def _motion_state(self, delta: float, beat: float) -> MusicalMotionState:
         raw_flag = _feature_bool(self._features, ("beat", "on_beat"), False)
         timestamp = _feature_timestamp(self._features)
@@ -949,6 +988,7 @@ class PartyVisualEngine:
             is_new = raw_flag and timestamp != self._last_beat_timestamp
         else:
             is_new = raw_flag and not self._last_beat_flag
+        self._onset_this_tick = is_new
         if is_new:
             self._last_beat_timestamp = timestamp
         self._last_beat_flag = raw_flag
@@ -1003,7 +1043,7 @@ class PartyVisualEngine:
         )
         motion = self._motion_state(delta, beat)
 
-        smoothing_delta = delta if delta > 0.0 else (1.0 / 60.0)
+        smoothing_delta = delta
         for name, target in raw_levels.items():
             self._smoothed[name] = _smooth_value(
                 self._smoothed[name],
@@ -1018,7 +1058,24 @@ class PartyVisualEngine:
         mid = float(self._smoothed["mid"] or 0.0)
         high = float(self._smoothed["high"] or 0.0)
 
-        if _feature_bool(self._features, ("beat", "on_beat"), False):
+        # A beat may catch a thread immediately, but must not pull the
+        # whole ribbon into a new position on one sample. Two inertial
+        # stages integrate the envelope in seconds at either frame rate.
+        silk = .31*bass + .69*energy
+        for stage, response in (("silk_rise", .115), ("silk_envelope", .17)):
+            silk = _smooth_value(
+                self._smoothed[stage], silk, delta,
+                attack_seconds=response, release_seconds=response,
+            )
+            self._smoothed[stage] = silk
+
+        # Slow to rest on decoded silence. The clock continues tracking
+        # phase; style transitions and trails have their own real-time decay.
+        drive = min(1.0, max(0.0, (energy - .035)*6))
+        motion_delta = delta * drive
+        self._light_time += motion_delta * (.12 if self.reduced_motion else 1.0)
+
+        if beat and self._onset_this_tick:
             self._beat_accent = max(self._beat_accent, beat * 0.08)
         self._beat_accent *= math.exp(-delta / 0.18) if delta else 1.0
         brightness = min(
@@ -1048,17 +1105,17 @@ class PartyVisualEngine:
             active_presets.intersection({"starfield", "aurora", "pulse"})
         )
         if needs_standard_particles:
-            for particle in self._particles:
+            for particle in self._particles[:self.particle_budget() if len(active_presets) == 1 else MAX_PARTICLES]:
                 drive = starfield_drive if "starfield" in active_presets else 1.0
                 particle.y = (
-                    particle.y + (delta * particle.speed * motion_scale * drive)
+                    particle.y + (motion_delta * particle.speed * motion_scale * drive)
                 ) % 1.0
                 particle.x = (
                     particle.x
-                    + (delta * particle.drift * motion_scale)
+                    + (motion_delta * particle.drift * motion_scale)
                     + (
-                        math.sin(self._elapsed + particle.phase)
-                        * delta
+                        math.sin(self._light_time + particle.phase)
+                        * motion_delta
                         * 0.002
                         * motion_scale
                     )
@@ -1099,7 +1156,7 @@ class PartyVisualEngine:
             wave_scale = 0.42 if self.reduced_motion else 1.0
             aurora_offsets = tuple(
                 math.sin(
-                    (self._elapsed * (0.34 + (index * 0.035)) * wave_scale)
+                    (self._light_time * (0.34 + (index * 0.035)) * wave_scale)
                     + index
                     + (aurora_levels[index % 4] * 0.32)
                 )
@@ -1116,7 +1173,7 @@ class PartyVisualEngine:
         )
         if "orb_cluster" in active_presets:
             orbs, cluster_radius, orb_rotation = self._orb_simulation.update(
-                delta,
+                motion_delta,
                 motion,
                 count=self.particle_budget("orb_cluster"),
                 energy=energy,
@@ -1168,7 +1225,8 @@ class PartyVisualEngine:
             previous_preset=self._previous_preset,
             transition_progress=transition,
             delta_seconds=delta,
-            elapsed_seconds=self._elapsed,
+            elapsed_seconds=self._elapsed, light_time=self._light_time,
+            silk_envelope=silk,
             energy=energy,
             bass=bass,
             low_mid=low_mid,
@@ -1330,6 +1388,7 @@ class PartyCanvas(QWidget):
         seed: int = 0,
         preset: str = "static",
         quality: str = "high",
+        accelerate: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("PartyCanvas")
@@ -1351,19 +1410,41 @@ class PartyCanvas(QWidget):
         self._frame: VisualFrame | None = self._engine.update(0.0)
         self._artwork: QPixmap | None = None
         self._artwork_cache: QPixmap | None = None
-        self._orb_sprite_cache: dict[tuple[int, int, int, int], QPixmap] = {}
+        self._orb_sprite_cache: dict[int, QPixmap] = {}
+        self._cover_frame = self._cover_key = None
+        self._guards_key = None
+        self._effect_clip = None
+        self._field = self._field_key = self._field_raster = None
+        self._pending_onset = None
         self._title = ""
         self._artist = ""
         self._album = ""
         self._is_playing = False
         self._has_track = False
         self._clock = QElapsedTimer()
+        self._last_tick_ns = self._next_tick_ns = 0
         self._last_simulation_seconds = 0.0
         self._render_requested = False
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.timeout.connect(self._render_tick)
         self._apply_timer_interval()
+        self._surface = None
+        if accelerate:
+            from music_vault.ui.party_surface import create_surface
+
+            self._surface = create_surface(self)
+
+    def _use_software(self) -> None:
+        if self._surface is not None:
+            surface, self._surface = self._surface, None
+            surface.hide()
+            surface.deleteLater()
+        self.update()
+
+    def _request_paint(self) -> None:
+        target = self if self._surface is None else self._surface
+        target.update()
 
     @property
     def rendering_active(self) -> bool:
@@ -1382,9 +1463,29 @@ class PartyCanvas(QWidget):
         return self._engine.firework_protected_rects
 
     def set_features(self, snapshot: object | None) -> None:
+        # Producers can outpace every display mode. Keep just the newest
+        # levels and one onset; no simulation, paint or timer work here.
         self._features = snapshot
-        self._engine.set_features(snapshot)
-        self._refresh_frame()
+        if snapshot is None:
+            self._pending_onset = None
+        elif _feature_bool(snapshot, ("beat", "on_beat"), False):
+            self._pending_onset = snapshot
+
+    def _consume_features(self):
+        latest = self._effective_features()
+        onset, self._pending_onset = self._pending_onset, None
+        if self._audio_reactivity_available and onset is not None and not _feature_bool(
+            latest, ("beat", "on_beat"), False,
+        ):
+            # Retain the original beat timestamp, never a stale audio buffer.
+            if isinstance(latest, Mapping):
+                latest = dict(latest)
+            else:
+                fields = ("energy", "rms", "level", "bass", "low_mid", "mid", "high", "brightness")
+                latest = {name: getattr(latest, name) for name in fields if hasattr(latest, name)}
+            latest.update(beat=True, timestamp=_feature_timestamp(onset),
+                          beat_strength=_feature_value(onset, ("beat_strength",), .5))
+        return latest
 
     def set_firework_protected_rects(
         self,
@@ -1393,6 +1494,8 @@ class PartyCanvas(QWidget):
         self._engine.set_firework_protected_rects(protected_rects)
 
     def set_preset(self, name: str) -> None:
+        if name == "static":
+            self.set_features(None)
         self._engine.set_preset(name)
         self._refresh_frame()
         self._sync_render_timer()
@@ -1400,9 +1503,11 @@ class PartyCanvas(QWidget):
     def set_palette(self, palette: ArtworkPalette) -> None:
         if not isinstance(palette, ArtworkPalette):
             raise TypeError("palette must be an ArtworkPalette")
+        if palette == self._palette:
+            return
         self._palette = palette
-        self._orb_sprite_cache.clear()
-        self.update()
+        self._field = self._field_key = self._field_raster = None
+        self._request_paint()
 
     def set_reduced_motion(self, reduced: bool) -> None:
         self._engine.set_reduced_motion(reduced)
@@ -1428,19 +1533,29 @@ class PartyCanvas(QWidget):
         self._apply_timer_interval()
 
     def set_show_artwork(self, show: bool) -> None:
+        if bool(show) == self._show_artwork:
+            return
         self._show_artwork = bool(show)
-        self.update()
+        self._field = self._field_key = self._field_raster = None
+        self._orb_sprite_cache.clear()
+        self._request_paint()
 
     def set_audio_reactivity_available(self, available: bool) -> None:
         self._audio_reactivity_available = bool(available)
         if not self._audio_reactivity_available:
-            self._features = None
+            self.set_features(None)
             self._engine.set_features(None)
             self._refresh_frame()
 
     def set_artwork(self, artwork: QPixmap | None) -> None:
         if artwork is not None and not isinstance(artwork, QPixmap):
             raise TypeError("artwork must be a QPixmap or None")
+        if self._artwork is not None and artwork is not None and (
+            self._artwork.cacheKey() == artwork.cacheKey()
+        ):
+            return
+        self._field = self._field_key = self._field_raster = None
+        self._orb_sprite_cache.clear()
         self._artwork = None
         if artwork is not None and not artwork.isNull():
             bounded = QPixmap(artwork)
@@ -1453,25 +1568,31 @@ class PartyCanvas(QWidget):
                 )
             self._artwork = bounded
         self._rebuild_artwork_cache()
-        self.update()
+        self._request_paint()
 
     def _rebuild_artwork_cache(self) -> None:
+        self._cover_frame = self._cover_key = None
         self._artwork_cache = None
         if self._artwork is None or self._artwork.isNull():
             return
         # Draw at physical resolution once, not on each beat or paint.
-        size = max(96, math.ceil(min(self.width(), self.height()) * 0.34))
+        size = max(96, math.ceil(center_artwork_rect(self.width(), self.height()).width() * 1.035))
         self._artwork_cache = sleeve_pixmap(self._artwork, size, dpr=self.devicePixelRatioF())
 
     def set_track_text(self, title: str, artist: str, album: str = "") -> None:
         self._title = str(title or "")[:240]
         self._artist = str(artist or "")[:240]
         self._album = str(album or "")[:240]
-        self.update()
+        self._request_paint()
 
     def set_playback_state(self, is_playing: bool, has_track: bool) -> None:
+        if (bool(is_playing), bool(has_track)) == (self._is_playing, self._has_track):
+            return
         self._is_playing = bool(is_playing)
         self._has_track = bool(has_track)
+        self._apply_timer_interval()
+        if not self._audio_reactivity_available:
+            self._engine.resample_ambient()
         self._refresh_frame()
 
     def _effective_features(self) -> object:
@@ -1516,6 +1637,8 @@ class PartyCanvas(QWidget):
         should_run = self._render_requested and self._engine.requires_animation
         if should_run and not self._timer.isActive():
             self._clock.start()
+            self._last_tick_ns = 0
+            self._apply_timer_interval()
             self._timer.start()
         elif not should_run and self._timer.isActive():
             self._timer.stop()
@@ -1525,6 +1648,7 @@ class PartyCanvas(QWidget):
         metrics: dict[str, float | int | str | bool] = self._adaptive.performance_metrics()
         metrics.update(
             {
+                "renderer": "software" if self._surface is None else "opengl",
                 "rendering_active": self.rendering_active,
                 "preset": self._engine.preset,
                 "quality": self._engine.quality,
@@ -1545,51 +1669,69 @@ class PartyCanvas(QWidget):
         return metrics
 
     def _target_fps(self) -> int:
-        if self._engine.reduced_motion:
+        if self._engine.reduced_motion or (
+            not self._is_playing and not self._audio_reactivity_available
+            and self._engine.requires_animation and self._frame_rate_mode == "auto"
+        ):
             return 30
         if self._frame_rate_mode in {"30", "60"}:
             return int(self._frame_rate_mode)
         return self._engine.target_fps
 
     def _apply_timer_interval(self) -> None:
-        self._timer.setInterval(max(1, round(1000 / self._target_fps())))
+        period = round(1_000_000_000 / self._target_fps())
+        now = self._clock.nsecsElapsed() if self._clock.isValid() else 0
+        self._next_tick_ns = now + period
+        self._timer.setInterval(round(period / 1_000_000))
 
     def _refresh_frame(self) -> None:
         self._frame = self._engine.update(0.0, self._effective_features())
-        self.update()
+        self._request_paint()
 
     def _render_tick(self) -> None:
-        work_clock = QElapsedTimer()
-        work_clock.start()
-        if self._clock.isValid():
-            elapsed = self._clock.nsecsElapsed() / 1_000_000_000.0
-            self._clock.restart()
-        else:
-            elapsed = 1.0 / self._engine.target_fps
-            self._clock.start()
-        self._frame = self._engine.update(elapsed, self._effective_features())
-        self._last_simulation_seconds = work_clock.nsecsElapsed() / 1_000_000_000.0
-        self.update()
+        if not self._clock.isValid():
+            return
+        now = self._clock.nsecsElapsed()
+        elapsed = (now - self._last_tick_ns) / 1_000_000_000
+        self._last_tick_ns = now
+        self._frame = self._engine.update(elapsed, self._consume_features())
+        self._request_paint()
         self._sync_render_timer()
+        if not self._timer.isActive():
+            return
+        done = self._clock.nsecsElapsed()
+        self._last_simulation_seconds = (done - now) / 1_000_000_000
+        # Stay on the 60/30 Hz grid (17+16+17 ms, not 17 forever).
+        # Skip missed deadlines after a stall, never burst to catch up.
+        period = round(1_000_000_000 / self._target_fps())
+        self._next_tick_ns += period
+        if self._next_tick_ns - done < period // 2:
+            self._next_tick_ns = done + period
+        self._timer.start(max(1, round((self._next_tick_ns - done) / 1_000_000)))
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 - Qt override
-        del event
+        if self._surface is None:
+            self._paint_frame(self)
+
+    def _paint_frame(self, target: QWidget) -> None:
         paint_clock = QElapsedTimer()
         paint_clock.start()
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        self._paint_background(painter)
-        frame = self._frame or self._engine.update(0.0, self._features)
-        if frame.previous_preset and frame.transition_progress < 1.0:
-            self._paint_preset(
-                painter, frame.previous_preset, frame, 1.0 - frame.transition_progress
-            )
-            self._paint_preset(painter, frame.preset, frame, frame.transition_progress)
-        else:
-            self._paint_preset(painter, frame.preset, frame, 1.0)
-        self._paint_center(painter, frame)
-        painter.end()
+        painter = QPainter(target)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            self._paint_background(painter)
+            frame = self._frame or self._engine.update(0.0, self._features)
+            if frame.previous_preset and frame.transition_progress < 1.0:
+                self._paint_preset(
+                    painter, frame.previous_preset, frame, 1.0 - frame.transition_progress
+                )
+                self._paint_preset(painter, frame.preset, frame, frame.transition_progress)
+            else:
+                self._paint_preset(painter, frame.preset, frame, 1.0)
+            self._paint_center(painter, frame)
+        finally:
+            painter.end()
         if (
             self._quality_mode == "auto"
             and not self._engine.reduced_motion
@@ -1602,16 +1744,42 @@ class PartyCanvas(QWidget):
                 self._engine.set_quality(changed_quality)
                 self._apply_timer_interval()
 
+    def event(self, event):
+        result = super().event(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange and hasattr(self, "_artwork"):
+            self._rebuild_artwork_cache()
+        return result
+
     def resizeEvent(self, event: object) -> None:  # noqa: N802 - Qt override
+        self._engine.set_viewport(self.width(), self.height())
+        if self._surface is not None:
+            self._surface.setGeometry(self.rect())
         self._rebuild_artwork_cache()
         super().resizeEvent(event)
 
     def _paint_background(self, painter: QPainter) -> None:
-        gradient = QLinearGradient(0.0, 0.0, float(self.width()), float(self.height()))
-        gradient.setColorAt(0.0, _qcolor(self._palette.background))
-        gradient.setColorAt(0.55, _qcolor(self._palette.surface))
-        gradient.setColorAt(1.0, _qcolor(self._palette.background))
-        painter.fillRect(self.rect(), gradient)
+        if self._field is None:
+            self._field = party_light.night_field(
+                self._palette, self._artwork if self._show_artwork else None,
+            )
+        if self._surface is not None:
+            painter.drawPixmap(self.rect(), self._field)
+            return
+        # The base doesn't move. Cache its physical raster once the palette
+        # settles. Never retain a sequence of full-resolution frames.
+        key = self._field.cacheKey(), self.width(), self.height(), self.devicePixelRatioF()
+        if self._field_key != key:
+            self._field_key, self._field_raster = key, None
+        elif self._field_raster is None:
+            dpr = self.devicePixelRatioF()
+            w, h = round(self.width()*dpr), round(self.height()*dpr)
+            if 0 < w*h <= 9_000_000:
+                self._field_raster = self._field.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                self._field_raster.setDevicePixelRatio(dpr)
+        if self._field_raster is None:
+            painter.drawPixmap(self.rect(), self._field)
+        else:
+            painter.drawPixmap(0, 0, self._field_raster)
 
     def _paint_preset(
         self, painter: QPainter, preset: str, frame: VisualFrame, opacity: float
@@ -1633,7 +1801,8 @@ class PartyCanvas(QWidget):
         painter.restore()
 
     def _paint_pulse(self, painter: QPainter, frame: VisualFrame) -> None:
-        center = QPointF(self.width() / 2.0, self.height() / 2.0)
+        center = center_artwork_rect(self.width(), self.height()).center()
+        painter.setClipPath(self._effect_clip_path(), Qt.IntersectClip)
         span = max(1.0, min(self.width(), self.height()))
         radius = span * (0.19 + (frame.pulse * 0.18))
         gradient = QRadialGradient(center, radius)
@@ -1664,9 +1833,7 @@ class PartyCanvas(QWidget):
         colors = (self._palette.primary, self._palette.secondary, self._palette.accent)
         painter.setPen(Qt.PenStyle.NoPen)
         for particle in frame.particles:
-            angle = (particle.x * math.tau) + (
-                frame.elapsed_seconds * (0.10 + (frame.mid * 0.22))
-            )
+            angle = particle.x * math.tau + frame.light_time * .18 + frame.mid * .12
             orbit = radius * (0.92 + (particle.depth * 0.78))
             point = QPointF(
                 center.x() + (math.cos(angle) * orbit),
@@ -1686,6 +1853,7 @@ class PartyCanvas(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         width = max(1, self.width())
         height = max(1, self.height())
+        painter.setClipPath(self._effect_clip_path(), Qt.IntersectClip)
         for particle in frame.particles:
             radius = max(
                 0.7,
@@ -1698,105 +1866,16 @@ class PartyCanvas(QWidget):
             painter.drawEllipse(QPointF(particle.x * width, particle.y * height), radius, radius)
 
     def _paint_aurora(self, painter: QPainter, frame: VisualFrame) -> None:
-        width = max(1.0, float(self.width()))
-        height = max(1.0, float(self.height()))
-        colors = (self._palette.primary, self._palette.secondary, self._palette.accent)
-        painter.setPen(Qt.PenStyle.NoPen)
-        levels = (frame.bass, frame.low_mid, frame.mid, frame.high)
-        bar_accent = (
-            (math.sin(math.pi * frame.motion.bar_phase) ** 2)
-            * frame.motion.tempo_confidence
-            * (0.015 if frame.reduced_motion else 0.04)
-        )
-        for index, offset in enumerate(frame.aurora_offsets):
-            baseline = height * (0.17 + (index * 0.085))
-            band_level = levels[index % len(levels)]
-            amplitude = height * (
-                0.045
-                + (frame.energy * 0.025)
-                + (band_level * 0.045)
-                + bar_accent
-            )
-            path = QPainterPath(QPointF(0.0, baseline + (offset * amplitude)))
-            segments = 8
-            for segment in range(1, segments + 1):
-                x = width * (segment / segments)
-                wave = math.sin((segment * 0.82) + offset + (index * 0.74))
-                path.lineTo(x, baseline + (wave * amplitude))
-            path.lineTo(width, height)
-            path.lineTo(0.0, height)
-            path.closeSubpath()
-            gradient = QLinearGradient(0.0, baseline, width, height)
-            color = colors[index % len(colors)]
-            gradient.setColorAt(0.0, _qcolor(color, 20))
-            gradient.setColorAt(0.5, _qcolor(color, 62))
-            gradient.setColorAt(1.0, _qcolor(self._palette.background, 0))
-            painter.setBrush(gradient)
-            painter.drawPath(path)
-
-        colors = (self._palette.primary, self._palette.secondary, self._palette.accent)
-        for particle in frame.particles:
-            painter.setBrush(
-                _qcolor(
-                    colors[particle.color_index % len(colors)],
-                    round(min(0.45, particle.opacity) * 90),
-                )
-            )
-            radius = max(0.55, particle.size * 0.5)
-            painter.drawEllipse(
-                QPointF(particle.x * width, particle.y * height), radius, radius
-            )
+        party_light.silk(painter, self, frame)
 
     def _orb_sprite(self, orb: OrbState, diameter: int) -> QPixmap:
-        diameter_bucket = max(4, min(64, round(diameter / 4) * 4))
-        # Material alpha lives in the sprite. Depth is applied once, by the
-        # painter, not baked into another multiplicative opacity bucket.
-        key = (diameter_bucket, orb.color_index % 3, 0, 0)
-        cached = self._orb_sprite_cache.get(key)
-        if cached is not None:
-            return cached
-        if len(self._orb_sprite_cache) >= MAX_ORB_SPRITE_CACHE:
-            self._orb_sprite_cache.pop(next(iter(self._orb_sprite_cache)))
-        palette = palette_for_preset(self._palette, "orb_cluster")
-        colors = (palette.primary, palette.secondary, palette.accent)
-        color = colors[orb.color_index % len(colors)]
-        pixmap = QPixmap(diameter_bucket, diameter_bucket)
-        pixmap.fill(Qt.GlobalColor.transparent)
-        sprite_painter = QPainter(pixmap)
-        sprite_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        radius = diameter_bucket / 2.0
-        gradient = QRadialGradient(
-            QPointF(radius * 0.68, radius * 0.64),
-            radius,
-            QPointF(radius * 0.58, radius * 0.52),
-        )
-        highlight = tuple(min(255, round(channel * 0.46 + 138)) for channel in color)
-        rim = tuple(max(0, round(channel * 0.30)) for channel in color)
-        gradient.setColorAt(0.0, _qcolor(highlight, 238))
-        gradient.setColorAt(0.22, _qcolor(color, 236))
-        gradient.setColorAt(0.54, _qcolor(color, 206))
-        gradient.setColorAt(0.83, _qcolor(rim, 224))
-        gradient.setColorAt(0.96, _qcolor(color, 96))
-        gradient.setColorAt(1.0, _qcolor(rim, 0))
-        sprite_painter.setPen(Qt.PenStyle.NoPen)
-        sprite_painter.setBrush(gradient)
-        sprite_painter.drawEllipse(QRectF(0.0, 0.0, diameter_bucket, diameter_bucket))
-        sprite_painter.setBrush(Qt.BrushStyle.NoBrush)
-        sprite_painter.setPen(QPen(_qcolor(highlight, 218), max(0.7, diameter_bucket * 0.020)))
-        inset = diameter_bucket * 0.14
-        sprite_painter.drawArc(
-            QRectF(inset, inset, diameter_bucket - 2 * inset, diameter_bucket - 2 * inset),
-            35 * 16, 105 * 16,
-        )
-        sprite_painter.setPen(Qt.PenStyle.NoPen)
-        sprite_painter.setBrush(_qcolor((234, 255, 250), 232))
-        sprite_painter.drawEllipse(
-            QPointF(radius * 0.66, radius * 0.63),
-            max(0.6, radius * 0.08), max(0.5, radius * 0.06),
-        )
-        sprite_painter.end()
-        self._orb_sprite_cache[key] = pixmap
-        return pixmap
+        # Four physical sizes, independent of palette, animated depth and DPR.
+        edge = next((n for n in (64, 144, 320) if n >= diameter), 640)
+        if edge not in self._orb_sprite_cache:
+            self._orb_sprite_cache[edge] = party_light.glass_plate(
+                edge, self._artwork if self._show_artwork else None,
+            )
+        return self._orb_sprite_cache[edge]
 
     def _center_text_font(
         self,
@@ -1814,7 +1893,9 @@ class PartyCanvas(QWidget):
         """
         font = QFont(self.font())
         font.setWeight(weight)
-        requested = max(minimum, round(min(self.width(), self.height()) / divisor))
+        if weight == QFont.Weight.DemiBold:
+            font.setLetterSpacing(QFont.AbsoluteSpacing, -.35)
+        requested = max(minimum, round(min(self.width(), self.height()) / divisor * 1.18))
         font.setPointSizeF(float(requested))
         available = max(1.0, row_height - 4.0)
         measured = QFontMetricsF(font, self).height()
@@ -1825,104 +1906,144 @@ class PartyCanvas(QWidget):
                 font.setPointSizeF(max(1.0, font.pointSizeF() - 0.25))
         return font
 
-    def _effect_clip_path(self) -> QPainterPath:
-        """Clip complete effect geometry, including trails, halos and pen width.
-
-        Burst-center avoidance alone cannot protect text from a travelling tail.
-        The tiny expansion also keeps antialiased edges outside protected pixels.
-        """
-        width, height = max(1.0, float(self.width())), max(1.0, float(self.height()))
-        allowed = QPainterPath()
-        allowed.addRect(QRectF(0.0, 0.0, width, height))
+    def _effect_guards(self):
+        """Return immutable pixel bounds, shared by simulation and painting."""
+        width, height = max(1, self.width()), max(1, self.height())
+        key = (width, height, self._title, self._artist or self._album, self.font().key(),
+               self.logicalDpiY(), self.devicePixelRatioF(), self.firework_protected_rects)
+        if self._guards_key == key:
+            return self._guards
         artwork = center_artwork_rect(width, height)
         rects = [
-            artwork.adjusted(-18.0, -18.0, 18.0, 10.0),
-            QRectF(0.0, 0.0, width * 0.20, height * 0.18),
-            QRectF(width * 0.80, 0.0, width * 0.20, height * 0.18),
+            artwork.adjusted(-18, -18, 18, 10),
+            QRectF(0, 0, width*.20, height*.18),
+            QRectF(width*.80, 0, width*.20, height*.18),
         ]
-        # Match the existing title/artist typography. Protect the actual text,
-        # not an empty full-width band that shears the constellation in half.
-        for text, y_offset, row_height, divisor, minimum, weight in (
-            (self._title, 14.0, 32.0, 55, 10, QFont.Weight.DemiBold),
-            (self._artist or self._album, 46.0, 28.0, 68, 9, QFont.Weight.Normal),
+        for text, offset, row, divisor, minimum, weight in (
+            (self._title, 14, 32, 55, 10, QFont.Weight.DemiBold),
+            (self._artist or self._album, 46, 28, 68, 9, QFont.Weight.Normal),
         ):
-            if not text:
-                continue
-            font = self._center_text_font(row_height, divisor, minimum, weight)
-            text_width = min(max(1.0, width - 80.0), QFontMetricsF(font, self).horizontalAdvance(text))
-            rects.append(QRectF(
-                (width - text_width) / 2.0 - 8.0,
-                artwork.bottom() + y_offset - 4.0, text_width + 16.0, row_height + 8.0,
-            ))
+            if text:
+                font = self._center_text_font(row, divisor, minimum, weight)
+                extent = min(max(1, width-80), QFontMetricsF(font, self).horizontalAdvance(text))
+                rects.append(QRectF((width-extent)/2-8, artwork.bottom()+offset-4, extent+16, row+8))
         rects.extend(
-            QRectF(left * width, top * height, (right - left) * width, (bottom - top) * height)
+            QRectF(left*width, top*height, (right-left)*width, (bottom-top)*height)
             for left, top, right, bottom in self.firework_protected_rects
         )
-        for rect in rects:
-            protected = QPainterPath()
-            protected.addRect(rect.adjusted(-2.0, -2.0, 2.0, 2.0))
-            allowed = allowed.subtracted(protected)
-        return allowed
+        self._guards = tuple(r.adjusted(-2, -2, 2, 2).getCoords() for r in rects)
+        self._guards_key = key
+        self._effect_clip = None
+        return self._guards
+
+    def _effect_clip_path(self, guards=None) -> QPainterPath:
+        if guards is None:
+            guards = self._effect_guards()
+        if self._effect_clip is None:
+            allowed = QPainterPath()
+            allowed.addRect(QRectF(self.rect()))
+            for left, top, right, bottom in guards:
+                protected = QPainterPath()
+                protected.addRect(QRectF(left, top, right-left, bottom-top))
+                allowed = allowed.subtracted(protected)
+            self._effect_clip = allowed
+        return QPainterPath(self._effect_clip)
 
     def _paint_orb_cluster(self, painter: QPainter, frame: VisualFrame) -> None:
-        width = max(1.0, float(self.width()))
-        height = max(1.0, float(self.height()))
-        span = min(width, height)
-        painter.save()
-        painter.setClipPath(self._effect_clip_path(), Qt.ClipOperation.IntersectClip)
-        transition_opacity = painter.opacity()
-        for orb in frame.orbs:
-            diameter = max(4, round(span * (0.010 + 0.042 * orb.depth**2) * orb.size))
-            sprite = self._orb_sprite(orb, diameter)
-            rendered = diameter * (1.0 + (orb.accent * 0.04))
-            rect = QRectF(
-                (orb.x * width) - (rendered / 2.0),
-                (orb.y * height) - (rendered / 2.0),
-                rendered,
-                rendered,
-            )
-            painter.setOpacity(transition_opacity * max(0.0, min(0.88, orb.opacity)))
-            painter.drawPixmap(rect, sprite, sprite.rect())
-        painter.restore()
+        party_light.glass(painter, self, frame)
 
     def _paint_fireworks(self, painter: QPainter, frame: VisualFrame) -> None:
-        width = max(1.0, float(self.width()))
-        height = max(1.0, float(self.height()))
+        width, height = max(1, self.width()), max(1, self.height())
         span = min(width, height)
         palette = palette_for_preset(self._palette, "fireworks")
         colors = (palette.primary, palette.secondary, palette.accent)
         painter.save()
-        painter.setClipPath(self._effect_clip_path(), Qt.ClipOperation.IntersectClip)
+        guards = self._effect_guards()
+        painter.setClipPath(self._effect_clip_path(guards), Qt.IntersectClip)
+        opacity = painter.opacity()
         for particle in frame.firework_particles:
-            radius = max(0.7, span * 0.0015 * particle.size)
+            comet = particle.phase == "comet"
+            ember = particle.phase == "ember"
+            radius = max(.92, span * .00188 * particle.size)
             center = QPointF(particle.x * width, particle.y * height)
+            halo = radius * (6 if comet else 3.6)
+            fade = party_light.separation(center.x(), center.y(), halo, guards, .04*span)
+            if fade <= 0:
+                continue
+            painter.setOpacity(opacity * fade)
             color = colors[particle.color_index % len(colors)]
-            alpha = round(min(0.78, particle.opacity) * 250)
-            points = tuple(QPointF(x * width, y * height) for x, y in particle.trail)
-            if len(points) > 1 and not frame.reduced_motion:
-                path = QPainterPath(points[0])
-                for point in points[1:]:
+            alpha = round(min(.78, particle.opacity) ** .82 * 248)
+            if len(particle.trail) > 1 and not frame.reduced_motion:
+                first, *trail = (QPointF(x*width, y*height) for x, y in particle.trail)
+                path = QPainterPath(first)
+                for point in trail:
                     path.lineTo(point)
                 path.lineTo(center)
-                trail_gradient = QLinearGradient(points[0], center)
-                trail_gradient.setColorAt(0.0, _qcolor(color, round(alpha * 0.18)))
-                trail_gradient.setColorAt(0.50, _qcolor(color, round(alpha * 0.80)))
-                trail_gradient.setColorAt(1.0, _qcolor(palette.foreground, alpha))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(_qcolor(color, round(alpha * 0.10)), radius * 3.4))
+                gradient = QLinearGradient(first, center)
+                gradient.setColorAt(0, _qcolor(color, 0))
+                gradient.setColorAt(.56, _qcolor(color, round(alpha * (.38 if ember else .82))))
+                gradient.setColorAt(1, _qcolor(palette.foreground, alpha))
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(_qcolor(color, round(alpha*.09)), radius*3.4))
                 painter.drawPath(path)
-                painter.setPen(QPen(trail_gradient, max(0.7, radius * 0.75)))
+                painter.setPen(QPen(gradient, max(.92, radius * (1.45 if comet else .84))))
                 painter.drawPath(path)
-            glow = QRadialGradient(center, radius * 3.0)
-            glow.setColorAt(0.0, _qcolor(color, alpha))
-            glow.setColorAt(0.32, _qcolor(color, round(alpha * 0.52)))
-            glow.setColorAt(1.0, _qcolor(color, 0))
-            painter.setPen(Qt.PenStyle.NoPen)
+            glow = QRadialGradient(center, halo)
+            glow.setColorAt(0, _qcolor(color, alpha))
+            glow.setColorAt(.32, _qcolor(color, round(alpha * .52)))
+            glow.setColorAt(1, _qcolor(color, 0))
+            painter.setPen(Qt.NoPen)
             painter.setBrush(glow)
-            painter.drawEllipse(center, radius * 3.0, radius * 3.0)
-            painter.setBrush(_qcolor(palette.foreground, round(alpha * 0.80)))
-            painter.drawEllipse(center, radius * 0.46, radius * 0.46)
+            painter.drawEllipse(center, halo, halo)
+            painter.setBrush(_qcolor(palette.foreground, round(alpha * particle.brightness)))
+            tip = radius * (1.03 if comet else .66)
+            painter.drawEllipse(center, tip, tip)
+            if comet and not frame.reduced_motion:
+                # A short fan of sparks follows the launch. All offsets
+                # are attached to trail points; no per-frame randomness.
+                for index, (u, v) in enumerate(reversed(particle.trail)):
+                    weight = (1 - index/MAX_FIREWORK_TRAIL_POINTS)**2
+                    dx = math.sin(77*v + 5*particle.burst_id) * span*.011
+                    painter.setOpacity(opacity * fade * weight)
+                    painter.drawEllipse(QPointF(u*width + dx, v*height), tip*.58, tip*.58)
         painter.restore()
+
+    def _draw_sleeve(self, painter, rect):
+        party_light.sleeve_shadow(painter, rect, self._palette)
+        painter.save()
+        clip = QPainterPath()
+        radius = rect.width()*.052
+        clip.addRoundedRect(rect, radius, radius)
+        painter.setClipPath(clip, Qt.IntersectClip)
+        if self._show_artwork and self._artwork_cache is not None:
+            painter.drawPixmap(rect, self._artwork_cache, self._artwork_cache.rect())
+        else:
+            paint_placeholder(painter, rect, self._album or self._title, portrait=False)
+        painter.restore()
+
+    def _paint_sleeve(self, painter, rect, rest):
+        # Paint the shadow, edge, placeholder and rounded-mask artwork into
+        # one physical-resolution layer. Pulse alone changes its footprint.
+        dpr = self.devicePixelRatioF()
+        edge = max(1, math.ceil(rest.width()*1.28*dpr))
+        key = (rest.width(), dpr, self._show_artwork, self._album or self._title,
+               self._palette.foreground)
+        if edge > 2200 or rect != rest:
+            self._draw_sleeve(painter, rect)
+            return
+        if self._cover_key != key:
+            self._cover_frame = QPixmap(edge, edge)
+            self._cover_frame.fill(Qt.transparent)
+            self._cover_frame.setDevicePixelRatio(dpr)
+            cover = QRectF(rest)
+            cover.moveCenter(QPointF(edge/(2*dpr), edge/(2*dpr)))
+            with QPainter(self._cover_frame) as layer:
+                layer.setRenderHint(QPainter.Antialiasing)
+                layer.setRenderHint(QPainter.SmoothPixmapTransform)
+                self._draw_sleeve(layer, cover)
+            self._cover_key = key
+        origin = rest.center() - QPointF(edge/(2*dpr), edge/(2*dpr))
+        painter.drawPixmap(origin, self._cover_frame)
 
     def _paint_center(self, painter: QPainter, frame: VisualFrame) -> None:
         width = max(1.0, float(self.width()))
@@ -1946,25 +2067,14 @@ class PartyCanvas(QWidget):
         transform = frame.album_transform
         artwork_size = base_artwork_size * transform.scale
         center_x = (width / 2.0) + (transform.translate_x * width)
-        center_y = (height / 2.0) - 24.0 + (transform.translate_y * height)
+        center_y = base_artwork_rect.center().y() + (transform.translate_y * height)
         artwork_rect = QRectF(
             center_x - (artwork_size / 2.0),
             center_y - (artwork_size / 2.0),
             artwork_size,
             artwork_size,
         )
-        painter.save()
-        clip = QPainterPath()
-        clip.addRoundedRect(artwork_rect, artwork_size * 0.07, artwork_size * 0.07)
-        painter.setClipPath(clip)
-        if self._show_artwork and self._artwork_cache is not None:
-            painter.drawPixmap(artwork_rect, self._artwork_cache, self._artwork_cache.rect())
-        else:
-            placeholder = QLinearGradient(artwork_rect.topLeft(), artwork_rect.bottomRight())
-            placeholder.setColorAt(0.0, _qcolor(self._palette.primary))
-            placeholder.setColorAt(1.0, _qcolor(self._palette.secondary))
-            painter.fillRect(artwork_rect, placeholder)
-        painter.restore()
+        self._paint_sleeve(painter, artwork_rect, base_artwork_rect)
 
         if self._title:
             painter.setPen(_qcolor(self._palette.foreground, 230))

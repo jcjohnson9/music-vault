@@ -249,7 +249,7 @@ def interpolate_palette(
 
 @lru_cache(maxsize=128)
 def palette_for_preset(palette: ArtworkPalette, preset: str) -> ArtworkPalette:
-    """Apply the chosen A-orbs/B-fireworks art direction, retaining cover hue."""
+    """Tint the lights, not the shadows. The sleeve stays the key light."""
     if preset == "orb_cluster":
         targets = ((128, 224, 218), (168, 156, 240), (241, 226, 200))
     elif preset == "fireworks":
@@ -257,7 +257,7 @@ def palette_for_preset(palette: ArtworkPalette, preset: str) -> ArtworkPalette:
     else:
         return palette
     lights = [ensure_contrast(interpolate_perceptual_color(source, target, strength), palette.background, 3.0)
-              for source, target, strength in zip((palette.primary, palette.secondary, palette.accent), targets, (0.72, 0.80, 0.82))]
+              for source, target, strength in zip((palette.primary, palette.secondary, palette.accent), targets, (0.13, 0.28, 0.41))]
     return ArtworkPalette(palette.background, palette.surface, *lights, palette.foreground)
 
 
