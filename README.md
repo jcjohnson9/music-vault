@@ -283,14 +283,14 @@ except the restrained four-beat Pulse, while a smooth beat clock turns transient
 analysis into phrase-scale motion. Party Mode reuses the existing player,
 output, queue, playback context, volume, and transport behavior.
 
-The V1.1 visual refinement combines dimensional glass orbs with choreographed
-comet-and-crown fireworks. Artwork influences a perceptually blended palette
-over a neutral dark stage. Particle/trail budgets stay bounded, and visible
-lyrics and controls are protected. Reduced-motion and paused/hidden behavior
-remain part of the same renderer; no extra playback engine is introduced.
+Press **V** to change the look without interrupting the song. **Aurora** is
+the light-ribbon scene. **Orb Cluster** uses optical glass, and **Fireworks**
+launches comets into falling crowns. All three take color from the cover.
+The [motion renderer](docs/PARTY_MOTION.md) uses a native graphics surface
+where available, with a software fallback. Only one player is used.
 
-Lyrics are Off by default and appear in a separate overlay directly above the
-playback bar. Local/manual, adjacent, embedded, and cached sources are checked
+Lyrics are Off by default. The reading area fits below or beside the cover.
+Local/manual, adjacent, embedded, and cached sources are checked
 before an optional consent-gated LRCLIB lookup. Synchronized lyrics follow the
 player position; plain lyrics are labeled and never presented as synchronized.
 Provider results are cached privately under `data/lyrics/`, never written into

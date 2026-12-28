@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import math
 import time
 import weakref
 from collections.abc import Mapping
@@ -263,6 +264,8 @@ class PartyModeWindow(QMainWindow):
         self._player_signals_connected = False
         self._current_track_id: int | None = None
         self._lyrics_identity: TrackLyricsIdentity | None = None
+        self._track_loaded = False
+        self._mode_display = self._play_display = None
         self._current_cover_identity = ""
         self._overlay_visible = True
         self._overlay_hovered = False
@@ -307,7 +310,6 @@ class PartyModeWindow(QMainWindow):
             child.setMouseTracking(True)
             child.installEventFilter(self)
         self.apply_settings({**self._settings, **self._lyrics_settings})
-        self.refresh_from_host(force=True)
 
     @property
     def audio_reactivity_available(self) -> bool:
@@ -332,7 +334,7 @@ class PartyModeWindow(QMainWindow):
         stack.setContentsMargins(0, 0, 0, 0)
         stack.setStackingMode(QStackedLayout.StackingMode.StackAll)
 
-        self.canvas = PartyCanvas(root)
+        self.canvas = PartyCanvas(root, accelerate=True)
         self.canvas.setObjectName("PartyCanvas")
         stack.addWidget(self.canvas)
 
@@ -373,7 +375,7 @@ class PartyModeWindow(QMainWindow):
         self.preset_button = QPushButton("Static")
         self.preset_button.setObjectName("PartyGlassButton")
         self.preset_button.setIcon(ui_icon("visual-preset", 18, COLORS["text_primary"]))
-        self.preset_button.setToolTip("Cycle visual preset (V)")
+        self.preset_button.setToolTip("V  ·  Cycle presets, including Aurora light ribbons and Orb Cluster optical glass")
         self.preset_button.setAccessibleName("Cycle Party Mode visual preset")
         self.preset_button.clicked.connect(self.cycle_preset)
         self.help_button = QPushButton("Shortcuts")
@@ -501,7 +503,7 @@ class PartyModeWindow(QMainWindow):
         self.overlay_animation = QPropertyAnimation(effect, b"opacity", self)
         self.overlay_animation.setDuration(180)
         self.overlay_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self.overlay_animation.finished.connect(self._update_firework_lyrics_protection)
+        self.overlay_animation.finished.connect(self._position_lyrics_panel)
         stack.addWidget(self.overlay)
 
         self.help_panel = QFrame(root)
@@ -621,7 +623,7 @@ class PartyModeWindow(QMainWindow):
         )
         self.lyrics_controller.apply_settings(self._lyrics_settings)
         self._update_lyrics_button()
-        self.refresh_from_host(force=True)
+        self.refresh_from_host(force=not self._track_loaded or self.isVisible())
         self.lyrics_controller.resume()
         self._position_lyrics_panel()
         self._restart_overlay_timer()
@@ -630,7 +632,7 @@ class PartyModeWindow(QMainWindow):
         self._closed_notified = False
         self._overlay_hovered = False
         self._connect_player_signals()
-        self.refresh_from_host(force=True)
+        self.refresh_from_host()
         if screen is not None:
             try:
                 self.setGeometry(screen.geometry())
@@ -750,7 +752,7 @@ class PartyModeWindow(QMainWindow):
             self.overlay_animation.start()
         self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
         self._restart_overlay_timer()
-        self._update_firework_lyrics_protection()
+        self._position_lyrics_panel()
 
     def hide_overlay(self) -> None:
         if self._help_visible:
@@ -765,7 +767,10 @@ class PartyModeWindow(QMainWindow):
             self.overlay_animation.start()
         self.setCursor(QCursor(Qt.CursorShape.BlankCursor))
         self.overlay_timer.stop()
-        self._update_firework_lyrics_protection()
+        if self.overlay_effect.opacity() == 0.0:
+            self._position_lyrics_panel()
+        else:
+            self._update_firework_lyrics_protection()
 
     def toggle_overlay(self) -> None:
         if self._overlay_visible:
@@ -963,10 +968,11 @@ class PartyModeWindow(QMainWindow):
         if host is None:
             return
         track_id = getattr(host, "current_track_id", None)
-        if force or track_id != self._current_track_id:
+        if force or not self._track_loaded or track_id != self._current_track_id:
             self._current_track_id = track_id
             track = host.db.get_track(track_id) if track_id else None
             self._set_track(track)
+            self._track_loaded = True
         self._sync_modes()
         player = getattr(host, "player", None)
         if player is not None:
@@ -1039,7 +1045,7 @@ class PartyModeWindow(QMainWindow):
             return
         conn = getattr(getattr(self._host(), "db", None), "conn", None)
         paths = display_references(conn, self._current_track_id, path) if conn is not None else (path,)
-        edge = round(min(self.width(), self.height()) * self.devicePixelRatioF() * 0.34)
+        edge = round(min(self.width(), self.height()) * self.devicePixelRatioF() * 0.40)
         self._art_binding.set_sources(paths, edge=edge)
 
     def _present_artwork(self, artwork):
@@ -1092,6 +1098,10 @@ class PartyModeWindow(QMainWindow):
         autoplay = bool(getattr(host, "autoplay_enabled", False))
         shuffle = bool(getattr(host, "shuffle_enabled", False))
         repeat = str(getattr(host, "repeat_mode", "off"))
+        current = (autoplay, shuffle, repeat, len(getattr(host, "manual_queue", ())))
+        if self._mode_display == current:
+            return
+        self._mode_display = current
         self.auto_button.setProperty("active", autoplay)
         self.shuffle_button.setProperty("active", shuffle)
         self.repeat_button.setProperty("active", repeat != "off")
@@ -1104,7 +1114,7 @@ class PartyModeWindow(QMainWindow):
         repeat_icon = "repeat-one" if repeat == "one" else "repeat"
         self.repeat_button.setIcon(ui_icon(repeat_icon, 17))
         self.repeat_button.setToolTip(f"Repeat {repeat} (R)")
-        self.queue_label.setText(f"Q: {len(getattr(host, 'manual_queue', []))}")
+        self.queue_label.setText(f"Q: {current[-1]}")
 
     def _set_position(self, position: int) -> None:
         value = max(0, int(position))
@@ -1141,8 +1151,10 @@ class PartyModeWindow(QMainWindow):
         playing = state == QMediaPlayer.PlaybackState.PlayingState
         if not playing:
             self._set_audio_reactivity_available(False)
-        self.play_button.setIcon(ui_icon("pause" if playing else "play", 24))
-        self.play_button.setToolTip("Pause (Space)" if playing else "Play (Space)")
+        if playing != self._play_display:
+            self._play_display = playing
+            self.play_button.setIcon(ui_icon("pause" if playing else "play", 24))
+            self.play_button.setToolTip("Pause (Space)" if playing else "Play (Space)")
         if hasattr(self.canvas, "set_playback_state"):
             self.canvas.set_playback_state(playing, self._current_track_id is not None)
 
@@ -1251,36 +1263,52 @@ class PartyModeWindow(QMainWindow):
             panel.hide()
             self._update_firework_lyrics_protection()
             return
-        width = max(320, min(1_040, root.width() - 72))
+        w, h = root.width(), root.height()
         mode = panel.presentation_mode
-        compact = root.height() <= 800
-        panel.set_compact(compact)
-        preferred_height = {
-            "synchronized": 154,
-            "plain": 292,
-            "state": 96,
-        }.get(mode, 120)
-        if compact:
-            preferred_height = {
-                "synchronized": 24,
-                "state": 24,
-                "plain": 140,
-            }.get(mode, 24)
-        x = max(0, (root.width() - width) // 2)
+        art = center_artwork_rect(w, h)
         controls_top = self.controls_panel.mapTo(
             root, self.controls_panel.rect().topLeft()
         ).y()
-        protected_bottom = round(center_content_bottom(root.width(), root.height()))
-        content_y = protected_bottom + 4
-        available_height = max(0, controls_top - 8 - content_y)
-        minimum_height = 120 if mode == "plain" else preferred_height
-        if available_height >= minimum_height:
-            height = min(preferred_height, available_height)
-            y = controls_top - 8 - height
+        # Reclaim the rail only after the transport fades. Keep the sleeve
+        # and the two lines of metadata on a stable baseline.
+        controls = self._overlay_visible or self.overlay_effect.opacity() > 0.0
+        floor = controls_top - 8 if controls else h - 25
+        top = math.ceil(center_content_bottom(w, h)) + 4
+        room = floor - top
+        desired = {"synchronized": 164, "plain": 292, "state": 96}[mode]
+        width = max(1, min(1040, w - 72))
+        x = (w - width) // 2
+        # Keep a scrollable plain lyric under the sleeve when it fits.
+        # Otherwise use the open wing *above* the title. Portrait displays
+        # have more vertical space, so use the bottom rail there instead.
+        minimum = 162 if mode == "plain" else 24
+        if room >= desired:
+            height = desired
+        elif mode == "plain":
+            height = min(desired, room)
         else:
-            artwork_top = center_artwork_rect(root.width(), root.height()).top()
-            height = preferred_height
-            y = max(76, round(artwork_top - height - 12))
+            height = 24
+        if room < minimum:
+            margin = max(16, w//40)
+            right = math.ceil(art.right()) + max(18, math.ceil(.035*art.width()))
+            available = w - margin - right
+            if available >= panel.minimumWidth():
+                width = min(560, available)
+                x = right + (available-width)//2
+                height = min(desired, int(art.bottom()) - 80)
+                y = max(80, min(round(art.center().y()-height/2), int(art.bottom())-height))
+            else:
+                y = 78 if controls else 16
+                height = min(desired, int(art.top())-y-12)
+        else:
+            y = top + (room-height)//2
+        panel.set_compact(height < desired)
+        # A transient, very small native geometry (e.g. minimizing or a
+        # display handoff) must not construct a zero-sized lyrics widget.
+        if height < (88 if mode == "plain" else 24):
+            panel.hide()
+            self._update_firework_lyrics_protection()
+            return
         panel.setGeometry(x, y, width, height)
         panel.show()
         panel.raise_()
@@ -1374,6 +1402,7 @@ class PartyModeWindow(QMainWindow):
         return handled
 
     def closeEvent(self, event: object) -> None:
+        self._track_loaded = False
         self._art_binding.clear()
         self.lyrics_controller.suspend()
         self._disconnect_player_signals()
@@ -1396,6 +1425,7 @@ class PartyModeWindow(QMainWindow):
     def hideEvent(self, event: object) -> None:
         """Suspend all Party Mode work whenever the top-level surface is hidden."""
 
+        self._track_loaded = False
         self._art_binding.clear()
         self.canvas.set_artwork(None)
         self.lyrics_controller.suspend()

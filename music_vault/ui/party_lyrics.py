@@ -119,7 +119,7 @@ class PartyLyricsPanel(QFrame):
         self.setObjectName("PartyLyricsPanel")
         self.setAccessibleName("Party Mode lyrics")
         self.setMaximumWidth(1_040)
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(206)
         self._timeline = LyricsTimeline()
         self._timeline_index = -1
         self._available = False
@@ -129,8 +129,8 @@ class PartyLyricsPanel(QFrame):
         self._line_context = ("", "", "")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(30, 18, 30, 18)
-        layout.setSpacing(6)
+        layout.setContentsMargins(30, 10, 30, 10)
+        layout.setSpacing(4)
         self._layout = layout
         self._compact = False
 
@@ -149,7 +149,7 @@ class PartyLyricsPanel(QFrame):
         for label in (self.previous_label, self.current_label, self.next_label):
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             label.setTextFormat(Qt.TextFormat.PlainText)
-            label.setWordWrap(True)
+            label.setWordWrap(False)
             label.setMaximumWidth(980)
             label.setMinimumWidth(0)
             label.setSizePolicy(
@@ -172,6 +172,7 @@ class PartyLyricsPanel(QFrame):
         self.attribution_label.setObjectName("PartyLyricsAttribution")
         self.attribution_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.attribution_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.attribution_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
         layout.addWidget(self.state_label)
         layout.addWidget(self.previous_label)
@@ -196,11 +197,11 @@ class PartyLyricsPanel(QFrame):
                 border-radius: 22px;
             }}
             QFrame#PartyLyricsPanel[compact="true"] {{
-                background: rgba(8, 13, 21, 150);
+                background: rgba(5, 10, 17, 218);
                 border-radius: 12px;
             }}
             QLabel#PartyLyricsPrevious, QLabel#PartyLyricsNext {{
-                color: rgba(214, 224, 236, 118); font-size: 15px;
+                color: rgba(214, 224, 236, 177); font-size: 15px;
             }}
             QLabel#PartyLyricsCurrent {{
                 color: #F7FAFD; font-size: 23px; font-weight: 750;
@@ -255,13 +256,13 @@ class PartyLyricsPanel(QFrame):
         self._compact = normalized
         self.setProperty("compact", normalized)
         if normalized:
-            self._layout.setContentsMargins(14, 2, 14, 2)
+            self._layout.setContentsMargins(14, 1, 14, 1)
             self._layout.setSpacing(1)
         else:
-            self._layout.setContentsMargins(30, 18, 30, 18)
-            self._layout.setSpacing(6)
-        self.plain_view.setMinimumHeight(96 if normalized else 120)
-        self.plain_view.setMaximumHeight(120 if normalized else 220)
+            self._layout.setContentsMargins(30, 10, 30, 10)
+            self._layout.setSpacing(4)
+        self.plain_view.setMinimumHeight(60 if normalized else 120)
+        self.plain_view.setMaximumHeight(200 if normalized else 220)
         for widget in (
             self,
             self.state_label,
@@ -352,25 +353,30 @@ class PartyLyricsPanel(QFrame):
         self._render_line_context()
 
     def _render_line_context(self) -> None:
-        widths = (
-            max(48, self.width() // 4),
-            max(96, self.width() // 2),
-            max(48, self.width() // 4),
-        )
-        for label, raw, width in zip(
-            (self.previous_label, self.current_label, self.next_label),
-            self._line_context,
-            widths,
-        ):
-            displayed = raw
-            if self._compact and self._mode == "synchronized":
-                displayed = label.fontMetrics().elidedText(
-                    raw,
-                    Qt.TextElideMode.ElideRight,
-                    max(20, width - 18),
-                )
+        # One predictable row for context, up to two for a long lead line.
+        # Don't let a lyric resize the overlay while the song is playing.
+        usable = min(980, max(32, self.width() - (38 if self._compact else 72)))
+        labels = self.previous_label, self.current_label, self.next_label
+        for label, raw, share in zip(labels, self._line_context, (4, 2, 4)):
+            width = usable // share if self._compact else usable
+            metrics = label.fontMetrics()
+            line = raw.replace("\n", " ")
+            displayed = metrics.elidedText(line, Qt.ElideRight, width)
+            if (
+                not self._compact and label is self.current_label
+                and displayed != line and self.height() >= 160
+            ):
+                # Split on a word boundary if possible. Keep the exact line
+                # available to assistive technologies and in the tooltip.
+                first = displayed.removesuffix("…").rstrip()
+                split = first.rfind(" ")
+                if split >= len(first) // 2:
+                    first = first[:split]
+                rest = line[len(first):].lstrip()
+                displayed = first + "\n" + metrics.elidedText(rest, Qt.ElideRight, width)
             label.setText(displayed)
-            label.setToolTip(raw if displayed != raw else "")
+            label.setAccessibleName(raw)
+            label.setToolTip(raw if displayed.replace("\n", " ") != raw else "")
 
     def _show_only(self, mode: str, *, emit_change: bool = True) -> None:
         self._mode = mode
@@ -383,7 +389,7 @@ class PartyLyricsPanel(QFrame):
             else QBoxLayout.Direction.TopToBottom
         )
         self._layout.setStretch(1, 1)
-        self._layout.setStretch(2, 2)
+        self._layout.setStretch(2, 2 if self._compact else 3)
         self._layout.setStretch(3, 1)
         self.state_label.setVisible(state)
         self.previous_label.setVisible(synced)
@@ -397,7 +403,10 @@ class PartyLyricsPanel(QFrame):
         )
         self.setToolTip(attribution if self._compact else "")
         self.setVisible(mode != "hidden")
-        self.adjustSize()
+        if self.isWindow() and synced:
+            self.resize(760, 164)
+        else:
+            self.adjustSize()
         self._render_line_context()
         if emit_change:
             self.presentation_changed.emit()

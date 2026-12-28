@@ -653,8 +653,11 @@ def test_visible_lyrics_geometry_protects_fireworks_and_clears_when_hidden(
         assert bottom > (
             panel_top_left.y() + window.lyrics_panel.height()
         ) / window.canvas.height()
-        assert is_safe_firework_position(0.18, 0.20) is True
-        assert is_safe_firework_position(0.18, 0.20, protected) is False
+        # The plain text sits in the right reading rail, not across the top.
+        x, y = (left+right)/2, (top+bottom)/2
+        assert is_safe_firework_position(x, y) is True
+        assert is_safe_firework_position(x, y, protected) is False
+        assert is_safe_firework_position(0.18, 0.20, protected) is True
 
         window._lyrics_settings["party_mode_lyrics_enabled"] = False
         window._position_lyrics_panel()

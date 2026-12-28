@@ -116,6 +116,7 @@ _BATCH10_REVIEW_MARKER = "synthetic_batch10_smoke.json"
 SCENE_LABELS = {
     "library": "Library",
     "listening_room": "Listening Room — Keyboard & Queue",
+    "party_light": "Party Mode — Silent Motion",
     "albums": "Albums",
     "artists": "Artists",
     "artists_fetch_disabled": "Artists — Fetch Disabled",
@@ -4940,7 +4941,7 @@ def prepare_review_scene(window: object, scene: str) -> None:
         _prepare_batch10_managed_playlist_scene(window)
     elif scene in MULTI_SOURCE_REVIEW_SCENES:
         _prepare_batch10_sync_scene(window, scene)
-    elif scene == "listening_room":
+    elif scene in ("listening_room", "party_light"):
         from music_vault.core.navigation import Route
 
         if any(os.environ.get(flag) != "1" for flag in (
@@ -5121,6 +5122,61 @@ def review_scene_ready(window: object, scene: str) -> bool:
         if service is not None and int(getattr(service, "pending_count", 0)):
             return False
     return True
+
+
+def _silent_party_capture(window, app, size):
+    """Exercise both real paint paths without loading a source into the player."""
+    from PySide6.QtGui import QColor, QPixmap
+    from music_vault.ui.party_mode import PartyModeWindow
+
+    if not window.player.source().isEmpty() or window.manual_queue:
+        raise ReviewPlanError("Expected an idle synthetic profile for silent Party checks.")
+    party = PartyModeWindow(window)
+    party.setAttribute(Qt.WA_DontShowOnScreen)
+    party.resize(size.width, size.height)
+    canvas = party.canvas
+    try:
+        party.show()
+        app.processEvents()
+        art = QPixmap(450, 450)
+        art.fill(QColor("#DA7042"))
+        canvas.set_artwork(art)
+        canvas.set_track_text("Into the Light", "Northbound", "Synthetic")
+        canvas.set_playback_state(True, True)
+        canvas.set_audio_reactivity_available(True)
+        canvas.set_quality("high")
+        canvas.set_features({"energy": .62, "bass": .5, "high": .24})
+        canvas.set_preset("aurora")
+        canvas.start_rendering()
+        _wait_for_review_state(
+            app, lambda: canvas._frame.transition_progress >= 1 and canvas._frame.light_time > .6,
+            timeout=5, label="ribbons",
+        )
+        first = canvas.grab().toImage().scaled(120, 72)
+        canvas.set_preset("orb_cluster")
+        _wait_for_review_state(
+            app, lambda: canvas._frame.transition_progress >= 1 and canvas._frame.orbs,
+            timeout=5, label="optical glass",
+        )
+        second = canvas.grab().toImage().scaled(120, 72)
+        if first.isNull() or second.isNull() or first == second:
+            raise ReviewPlanError("Two distinct synthetic motion frames were expected.")
+        image = party.grab()
+        renderer = canvas.performance_metrics()["renderer"]
+        if canvas._surface is not None:
+            if not canvas._surface.isValid():
+                raise ReviewPlanError("A non-functional native surface was retained.")
+            canvas._use_software()
+            app.processEvents()
+            if canvas.grab().isNull() or not canvas.rendering_active:
+                raise ReviewPlanError("The software fallback was unavailable.")
+        _send_review_key(party, Qt.Key_Escape)
+        if party.isVisible() or canvas.rendering_active or not window.player.source().isEmpty():
+            raise ReviewPlanError("Silent Party review did not stop cleanly.")
+        return image, {"renderer": renderer, "distinct_frames": True, "idle_exit": True}
+    finally:
+        party.shutdown()
+        party.deleteLater()
 
 
 def _exercise_listening_room(window) -> None:
@@ -5852,10 +5908,13 @@ class UIReviewController(QObject):
                 capture_window = getattr(self.window, "party_mode_window", None)
                 if capture_window is None or not capture_window.isVisible():
                     raise ReviewPlanError("Party Mode capture surface is unavailable.")
-            pixmap = _grab_review_window(
-                capture_window,
-                direct_render=scene == "sync_source_failures",
-            )
+            if scene == "party_light":
+                pixmap, light_metrics = _silent_party_capture(self.window, self.app, size)
+            else:
+                pixmap = _grab_review_window(
+                    capture_window,
+                    direct_render=scene == "sync_source_failures",
+                )
             if pixmap.isNull():
                 raise ReviewPlanError("Qt returned an empty screenshot.")
 
@@ -5874,6 +5933,8 @@ class UIReviewController(QObject):
                 "captured_height": pixmap.height(),
                 "sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
             }
+            if scene == "party_light":
+                capture["party_light"] = light_metrics
             if scene == "listening_room":
                 table, panel = self.window.library_table, self.window.listening.panel
                 rows = table.viewport().height() // table.rowHeight(0)
