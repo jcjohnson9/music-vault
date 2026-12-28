@@ -100,13 +100,16 @@ recorded as a private aggregate diagnostic; Batch 10 does not merge duplicates.
 New files for a saved source are placed under:
 
 ```text
-<configured-download-root>/sources/<stable-storage-key>/
+<configured-download-root>/<playlist-folder>/
 ```
 
-The key is derived from normalized source identity, is safe for Windows, and
-does not change with labels or remote titles. Existing files are never moved or
-renamed. The global archive remains atomic compatibility history, but cannot
-override missing database/file evidence or suppress required recovery.
+The folder starts from the remote playlist title, made safe for Windows.
+Music Vault remembers that assignment for the source and download root.
+Conflicting names get a stable suffix. Changing a label or remote title does
+not move existing files. One shared song keeps its original file, even when
+several sources reference it. Right-click a track and choose **Show in Folder**
+to find that copy. The global archive remains atomic compatibility history,
+but cannot override missing database/file evidence or suppress required recovery.
 
 ## Occurrences, snapshots, and removals
 

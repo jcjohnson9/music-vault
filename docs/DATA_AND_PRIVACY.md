@@ -105,8 +105,9 @@ not contact YouTube. The supported boundary remains authorized public/unlisted
 playlists; there is no private-playlist OAuth, Google login, browser-cookie
 access, automatic startup sync, or background schedule.
 
-New source downloads use an identity-derived Windows-safe directory under the
-configured download root. Existing media is never moved or renamed, and valid
+New source downloads use a Windows-safe playlist folder directly under the
+configured download root. A private per-source binding keeps that folder stable
+when labels change. Sync never moves or renames existing media, and valid
 database/file identity anywhere in the configured Music Vault tree is reused
 across sources. A duplicate pre-existing identity is retained and recorded as
 a private conflict rather than silently merged.

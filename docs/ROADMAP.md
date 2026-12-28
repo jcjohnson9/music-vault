@@ -12,15 +12,20 @@ a label does not imply acceptance has passed or later work has begun.
 
 ## Current V1.1 outcome sequence
 
-1. Restore reliable authorized acquisition and truthful degraded/offline health.
-2. Deliver a listening-first desktop: universal search/actions, preserved
-   navigation, an understandable editable queue and native Windows media controls.
-3. Improve trustworthy metadata/art identity, favorites/history and local
-   genre/style/decade discovery while preserving manual authority and provenance.
-4. Refine premium presentation and Party Mode, with a concrete user taste
-   checkpoint, then measured packaged release-candidate acceptance.
+The desktop reassessment puts reliable sync, recoverable file locations and
+playback controls first, followed by launch responsiveness, cover accuracy,
+the listening workspace, Party Mode, local discovery and integrated release
+checks. Preserve the original audio stream, playlist origins and manual edits
+throughout. A synced phone companion follows the desktop milestone. The mobile
+design must support offline listening without requiring an account, preserve
+stable track identity across devices, and never infer deletion of desktop
+files from a change on the phone.
 
-Mobile implementation is deferred. Batch 12 was proposed, never implemented;
+Keep the existing search and navigation, editable queue, Windows media controls,
+favorites and history as the foundation. Review the actual moving Party Mode
+alternatives before choosing a final visual direction.
+
+The old Batch 12 export was proposed, never implemented;
 the numbered future sections are advisory history, not an active execution
 sequence. Bulk personal-library corrections, destructive cleanup, new
 authentication and public V1.1 publication require separate bounded approval.
