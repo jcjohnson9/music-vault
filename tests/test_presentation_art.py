@@ -285,7 +285,8 @@ class _StagingStore:
 def worker(db, art, *, enabled=True, writeback=False, tag_writer=None):
     from test_batch10_1_acceptance import TokenStore, FakeDiscogs, config
     return MetadataIntelligenceService(
-        db, config(metadata_fill_missing_artwork_enabled=enabled, metadata_writeback_enabled=writeback),
+        db, config(metadata_fill_missing_artwork_enabled=enabled, metadata_writeback_enabled=writeback,
+                   metadata_upgrade_source_thumbnails_enabled=enabled),
         token_store=TokenStore(), discogs_provider_factory=lambda _token: FakeDiscogs((candidate(),)),
         artwork_store_factory=lambda _token: art,
         tag_writer=tag_writer,

@@ -5,7 +5,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
+from PySide6.QtCore import QCoreApplication, QObject, QRunnable, QThreadPool, QTimer, Signal
 
 
 _SAFE_ERROR_RE = re.compile(r"^[a-z0-9_.:-]{1,80}$")
@@ -114,3 +114,14 @@ class MetadataTaskRunner(QObject):
             return
         self._closed = True
         self.cancel_all()
+
+    def retire(self) -> None:
+        """Let an in-flight request unwind without blocking dialog destruction."""
+        self.close()
+        if self._pool.activeThreadCount():
+            # QThreadPool destruction waits for its workers. Keep this closed
+            # runner alone alive, not the dialog or an active provider result.
+            self.setParent(QCoreApplication.instance())
+            QTimer.singleShot(100, self, self.retire)
+        else:
+            self.deleteLater()

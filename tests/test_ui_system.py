@@ -73,9 +73,10 @@ EXPECTED_REQUIRED_ICONS = {
 EXPECTED_OVERFLOW_ACTIONS = [
     "Remove From Playlist",
     "Edit Metadata",
+    "Find album art…",
     "Review Library Metadata",
     "Review Missing Files",
-    "Refresh Art",
+    "Rescan embedded art",
 ]
 
 LONG_TITLE = (
@@ -321,9 +322,10 @@ def test_overflow_button_keeps_exact_actions_and_callbacks(
     for text, icon_name, destructive in (
         ("Remove From Playlist", "remove", True),
         ("Edit Metadata", "metadata", False),
+        ("Find album art…", "albums", False),
         ("Review Library Metadata", "metadata", False),
         ("Review Missing Files", "warning", False),
-        ("Refresh Art", "refresh", False),
+        ("Rescan embedded art", "refresh", False),
     ):
         overflow.add_action(
             text,

@@ -1357,7 +1357,7 @@ class MetadataService:
                 )
             from .materializer import capture_metadata_state, structural_change_fields
 
-            if result.changed or structural_change_fields(transaction.before, capture_metadata_state(self.conn, track_id)):
+            if result.changed_fields - {"artwork"} or structural_change_fields(transaction.before, capture_metadata_state(self.conn, track_id)):
                 self.finalize_identity(track_id, reconcile_artist="artist" in result.changed_fields and prepared is None)
         return self._user_write_result(track_id, before, transaction)
 
@@ -1405,6 +1405,11 @@ class MetadataService:
         if evidence and evidence[0].provider != "musicbrainz":
             raise ValueError("Confirmed MusicBrainz metadata requires MusicBrainz evidence.")
         if evidence:
+            if "artwork" in selected and (
+                evidence[0].edition is None
+                or evidence[0].edition.entity_id != _clean_optional(release_id)
+            ):
+                raise ValueError("Selected cover differs from the reviewed edition.")
             for supplied, identity in ((recording, evidence[0].recording), (release, evidence[0].edition), (family, evidence[0].release_family)):
                 if supplied and (identity is None or supplied != identity.entity_id):
                     raise ValueError("Confirmed identity differs from selected candidate evidence.")
@@ -1486,7 +1491,7 @@ class MetadataService:
                 # Explicitly selecting another catalogue release authorizes
                 # only this track's membership change. The old album remains.
                 self.conn.execute("DELETE FROM track_album_memberships WHERE track_id=?", (track_id,))
-            if result.changed or structural_change_fields(transaction.before, capture_metadata_state(self.conn, track_id)):
+            if result.changed_fields - {"artwork"} or structural_change_fields(transaction.before, capture_metadata_state(self.conn, track_id)):
                 self.finalize_identity(track_id, reconcile_artist="artist" in result.changed_fields and not credits)
         return self._user_write_result(track_id, before, transaction)
 
@@ -1556,7 +1561,9 @@ class MetadataService:
                 actor="user",
                 reason="musicbrainz_confirmed",
             )
-            if not _skip_identity and any(value not in (None, "") for value in selected.values()):
+            if not _skip_identity and any(
+                key != "artwork" and value not in (None, "") for key, value in selected.items()
+            ):
                 self.conn.execute(
                     """
                     UPDATE tracks SET
@@ -2031,9 +2038,24 @@ class MetadataService:
         track_id: int,
         *,
         commit: bool = True,
+        expected_group_id: str | None = None,
+    ) -> MetadataChangeResult:
+        if expected_group_id is not None:
+            from .materializer import StaleMetadataProposal, _writer
+
+            if not commit and not self.conn.in_transaction:
+                raise RuntimeError("metadata_undo_requires_caller_transaction")
+            with _writer(self.conn):
+                group = self.preview_undo(track_id)
+                if group is None or group.change_group_id != expected_group_id:
+                    raise StaleMetadataProposal("metadata_undo_selection_changed")
+                return self._undo_current_change(track_id, group, commit=False)
+        return self._undo_current_change(track_id, self.preview_undo(track_id), commit=commit)
+
+    def _undo_current_change(
+        self, track_id: int, group: MetadataHistoryGroup | None, *, commit: bool,
     ) -> MetadataChangeResult:
         before = self.snapshot(track_id)
-        group = self.preview_undo(track_id)
         if group is None:
             return MetadataChangeResult(int(track_id), None, frozenset(), before, before)
         has_journal = self.conn.execute(

@@ -66,6 +66,7 @@ class IntelligenceRunResult:
     cancelled: bool = False
     applied_with_gaps: int = 0
     source_fallback: int = 0
+    artwork_updated: int = 0
 
 
 @dataclass(frozen=True)
@@ -1133,8 +1134,7 @@ class MetadataIntelligenceService:
                 return MetadataChangeResult(track_id, None, frozenset(), before, before)
             accepted_fields = {
                 name: value for name, value in automatic.items()
-                if name in proposal.field_names
-                or (name == "artwork" and proposal.allows_provider("discogs"))
+                if name in proposal.field_names and name != "artwork"
             }
             result = metadata.apply_automatic_fields(
                 track_id, accepted_fields, minimum_confidence=60,
@@ -1267,50 +1267,6 @@ class MetadataIntelligenceService:
         except TagWriteError as exc:
             raise TagWriteError("media_database_consistency_restore_failed") from exc
 
-    def _discogs_artwork_for_gap(
-        self,
-        *,
-        token: str,
-        candidate: ProviderReleaseCandidate | None,
-        snapshot,
-        settings: Mapping[str, object],
-        accepted: bool,
-    ) -> tuple[object | None, str]:
-        """Fetch one accepted front image without touching effective metadata."""
-
-        if settings.get("metadata_fill_missing_artwork_enabled") is not True:
-            return None, "not_requested"
-        if (
-            not accepted
-            or candidate is None
-            or candidate.artwork is None
-            or not candidate.release_id
-        ):
-            return None, "not_available"
-        artwork_state = snapshot.fields.get("artwork")
-        if artwork_state is None:
-            return None, "not_available"
-        try:
-            if self.artwork_store_factory is not None:
-                store = self.artwork_store_factory(token)
-            else:
-                from .discogs_artwork import DiscogsArtworkCache
-
-                store = DiscogsArtworkCache()
-            record = store.fetch_for_gap(
-                candidate.artwork,
-                accepted_release_id=candidate.release_id,
-                provider_score=candidate.provider_score,
-                current_cover_path=artwork_state.value,
-                manual=artwork_state.is_manual,
-                locked=artwork_state.is_locked,
-            )
-        except Exception as exc:
-            return None, sanitize_error_text(exc, max_length=200)
-        if record is None:
-            return None, "preserved_existing"
-        return record, "filled"
-
     def _process_item(
         self,
         db: MusicVaultDB,
@@ -1318,10 +1274,10 @@ class MetadataIntelligenceService:
         item,
         settings: Mapping[str, object],
         cancel_event: threading.Event | None,
-    ) -> str:
+    ) -> tuple[str, bool]:
         if cancel_event is not None and cancel_event.is_set():
             store.mark_item(item.id, "cancelled")
-            return "cancelled"
+            return "cancelled", False
         metadata = MetadataService(db)
         snapshot = metadata.snapshot(item.track_id)
         analyzed_state = capture_metadata_state(db.conn, item.track_id)
@@ -1341,8 +1297,14 @@ class MetadataIntelligenceService:
                     file_write_result="not_requested",
                     artwork_result="not_requested",
                 )
-                return "skipped"
+                return "skipped", False
         track = db.get_track(item.track_id)
+        asset = None
+        if (settings["metadata_discogs_enabled"] and settings["metadata_fill_missing_artwork_enabled"]
+                and not snapshot.fields["artwork"].is_locked and not snapshot.fields["artwork"].is_manual):
+            from .presentation_art import current_asset_info
+
+            asset = current_asset_info(snapshot.fields["artwork"].value)
         source = self._source_observations(db, item.track_id)
         raw_title = source.get("title") or snapshot.value("title") or Path(snapshot.path).stem
         uploader = source.get("artist") if snapshot.source_kind == "youtube" else None
@@ -1357,7 +1319,7 @@ class MetadataIntelligenceService:
         )
         if cancel_event is not None and cancel_event.is_set():
             store.mark_item(item.id, "cancelled")
-            return "cancelled"
+            return "cancelled", False
         parsed = adjudication.parsed
         discogs_candidates = adjudication.discogs_candidates
         musicbrainz_candidates = adjudication.musicbrainz_candidates
@@ -1431,45 +1393,7 @@ class MetadataIntelligenceService:
                     30.0, local_duration * 0.2
                 ):
                     provider_duration_mismatch[provider_name] = True
-        artwork_record, artwork_result = self._discogs_artwork_for_gap(
-            token=token,
-            candidate=ensemble.discogs_candidate,
-            snapshot=snapshot,
-            settings=settings,
-            accepted=bool(
-                not ensemble.provider_disagreement
-                and "version_identity_conflict" not in ensemble.reasons
-                and not provider_duration_mismatch["discogs"]
-            ),
-        )
-        # Valid source thumbnails are a separate, witnessed presentation-only
-        # operation. Legacy gap filling above retains its existing behavior.
-        artwork_upgrade = upgrade_record = None
-        if artwork_record is None and artwork_result == "preserved_existing":
-            from .presentation_art import (
-                accepted_release_witness, current_asset_info, prepare_artwork_upgrade,
-                validate_staged_artwork,
-            )
-            candidate = ensemble.discogs_candidate
-            witness = accepted_release_witness(db.conn, item.track_id, candidate.release_id)
-            artwork_upgrade = prepare_artwork_upgrade(
-                analyzed_state, witness, current_asset_info(snapshot.fields["artwork"].value),
-            )
-            if artwork_upgrade.allowed:
-                try:
-                    if self.artwork_store_factory is not None:
-                        art_store = self.artwork_store_factory(token)
-                    else:
-                        from .discogs_artwork import DiscogsArtworkCache
-                        art_store = DiscogsArtworkCache()
-                    upgrade_record = art_store.stage_accepted_front(
-                        candidate.artwork, accepted_release_id=candidate.release_id,
-                        provider_score=candidate.provider_score,
-                    )
-                    validate_staged_artwork(upgrade_record, artwork_upgrade)
-                except Exception as exc:
-                    upgrade_record = None
-                    artwork_result = sanitize_error_text(exc, max_length=200)
+        artwork_result = "not_requested"
         proposals: dict[str, object] = {
             field.field_name: _safe_scalar(field.value)
             for field in ensemble.fields
@@ -1569,81 +1493,10 @@ class MetadataIntelligenceService:
         committed_tags: _CommittedTagWrite | None = None
         try:
             with db.conn:
-                # Lock the writer before the final gap/staleness check so a
-                # manual artwork edit on another connection cannot be replaced
-                # by a provider result that arrived later.
                 db.conn.execute("BEGIN IMMEDIATE")
-                effective_automatic = dict(automatic)
-                if artwork_record is not None:
-                    from .discogs_artwork import is_true_artwork_gap
-
-                    latest_artwork = metadata.snapshot(item.track_id).fields.get("artwork")
-                    original_artwork = snapshot.fields.get("artwork")
-                    if (
-                        latest_artwork is None
-                        or original_artwork is None
-                        or latest_artwork.value != original_artwork.value
-                        or latest_artwork.is_manual != original_artwork.is_manual
-                        or latest_artwork.is_locked != original_artwork.is_locked
-                    ):
-                        artwork_result = "preserved_newer_artwork"
-                    elif not is_true_artwork_gap(
-                        latest_artwork.value,
-                        manual=latest_artwork.is_manual,
-                        locked=latest_artwork.is_locked,
-                    ):
-                        artwork_result = "preserved_existing"
-                    else:
-                        effective_automatic["artwork"] = AutomaticMetadataField(
-                            value=str(artwork_record.path),
-                            confidence=(
-                                candidate.provider_score
-                                if candidate is not None
-                                else 85.0
-                            ),
-                            provider="discogs_high_confidence",
-                            provider_reference=artwork_record.provider_page_url,
-                        )
-                result = self._materialize_analysis(
-                    db, int(item.track_id), metadata, proposal, ensemble, effective_automatic,
+                metadata_result = result = self._materialize_analysis(
+                    db, int(item.track_id), metadata, proposal, ensemble, automatic,
                 )
-                metadata_result = result
-                if upgrade_record is not None and proposal.allows_provider("discogs"):
-                    from .presentation_art import (
-                        accepted_release_witness, apply_artwork_upgrade, current_asset_info,
-                        prepare_artwork_upgrade,
-                    )
-                    # The original graph was just checked by materialization.
-                    # Rebase only our own accepted changes under this writer;
-                    # neither changed source bytes nor changed art authority can
-                    # be silently adopted after acquisition.
-                    fresh = capture_metadata_state(db.conn, item.track_id)
-                    original_art = next(row for row in analyzed_state["track_metadata_fields"]
-                                        if row["field_name"] == "artwork")
-                    fresh_art = next(row for row in fresh["track_metadata_fields"]
-                                     if row["field_name"] == "artwork")
-                    fresh_asset = current_asset_info(fresh_art["value"])
-                    if original_art != fresh_art or fresh_asset != artwork_upgrade.current_asset:
-                        artwork_result = "preserved_newer_artwork"
-                    else:
-                        fresh_decision = prepare_artwork_upgrade(
-                            fresh, accepted_release_witness(db.conn, item.track_id, candidate.release_id), fresh_asset,
-                        )
-                        if fresh_decision.allowed:
-                            artwork_change = apply_artwork_upgrade(db, fresh_decision, upgrade_record)
-                            if artwork_change.changed:
-                                proposals["_presentation_art_history_group"] = artwork_change.change_group_id
-                                proposals["_presentation_art_release_witness"] = fresh_decision.witness.journal_id
-                                if result.change_group_id:
-                                    proposals["_review_previous_applied_history_groups"] = [result.change_group_id]
-                                result = MetadataChangeResult(
-                                    result.track_id, artwork_change.change_group_id,
-                                    result.changed_fields | artwork_change.changed_fields,
-                                    result.before, artwork_change.after,
-                                )
-                                artwork_result = "upgraded_source_thumbnail"
-                        else:
-                            artwork_result = fresh_decision.reason
                 # Presentation-only selection never authorizes tag writeback,
                 # even when an existing metadata-writeback opt-in is enabled.
                 if settings.get("metadata_writeback_enabled") is True and metadata_result.changed:
@@ -1689,7 +1542,24 @@ class MetadataIntelligenceService:
                 }
                 candidate = ensemble.discogs_candidate
                 mb = ensemble.musicbrainz_candidate
-                proposals["_artwork"]["result"] = artwork_result
+                if asset is not None and not ensemble.provider_disagreement:
+                    from .accepted_artwork import prepare_front_intent
+
+                    # Only the accepted graph (not a proposed ID) can authorize
+                    # a front. Commit this request with its acceptance journal.
+                    try:
+                        front = prepare_front_intent(
+                            db.conn, item.track_id, candidate, proposal, decision, settings, asset,
+                        )
+                        proposals["_artwork"].update(front)
+                        if "intent" in front:
+                            proposals["_presentation_art_release_witness"] = front["intent"]["journal"]
+                        artwork_result = front["result"]
+                    except (LookupError, TypeError, ValueError, AttributeError):
+                        proposals["_artwork"].pop("intent", None)
+                        proposals.pop("_presentation_art_release_witness", None)
+                        artwork_result = "artwork_unavailable"
+                    proposals["_artwork"]["result"] = artwork_result
                 # Reprocessing an item must not erase its earlier accepted
                 # metadata/art authority, even when this scan is a true no-op.
                 saved_item = db.conn.execute(
@@ -1712,6 +1582,18 @@ class MetadataIntelligenceService:
                                               if value and value != result.change_group_id))
                 if previous:
                     proposals[history_key] = previous
+                if "intent" in proposals["_artwork"]:
+                    # History is authoritative. Reserve retry space only if the
+                    # complete summary still fits; never lose the acceptance.
+                    try:
+                        MetadataIntelligenceJobStore._json_summary({
+                            **proposals, "_artwork": {**proposals["_artwork"], "attempts": 0},
+                        })
+                    except (TypeError, ValueError):
+                        proposals["_artwork"].pop("intent")
+                        proposals.pop("_presentation_art_release_witness", None)
+                        artwork_result = "artwork_unavailable"
+                        proposals["_artwork"]["result"] = artwork_result
                 store.mark_item(
                     item.id,
                     state,
@@ -1757,7 +1639,7 @@ class MetadataIntelligenceService:
                 artwork_result=artwork_result,
                 error="media_tag_write_failed",
             )
-            return "failed"
+            return "failed", False
         except Exception:
             if committed_tags is not None:
                 self._restore_committed_tags(committed_tags)
@@ -1772,7 +1654,14 @@ class MetadataIntelligenceService:
             )
 
             import_accepted_saved_artist_relationships(db, (item.id,))
-        return state
+        artwork_updated = False
+        if "intent" in proposals["_artwork"]:
+            from .accepted_artwork import resolve_front
+
+            artwork_updated = resolve_front(
+                self, db, item.id, cancel_event, front=candidate.artwork, token=token,
+            )
+        return state, artwork_updated
 
     def _run_job(
         self,
@@ -1784,6 +1673,7 @@ class MetadataIntelligenceService:
         store = MetadataIntelligenceJobStore(db)
         settings = self._settings()
         processed = applied = applied_with_gaps = source_fallback = 0
+        artwork_updated = 0
         review = no_match = failed = 0
         cancelled = False
         while True:
@@ -1794,7 +1684,8 @@ class MetadataIntelligenceService:
             if item is None:
                 break
             try:
-                state = self._process_item(db, store, item, settings, cancel_event)
+                state, changed = self._process_item(db, store, item, settings, cancel_event)
+                artwork_updated += int(changed)
             except Exception as exc:
                 state = "failed"
                 store.mark_item(
@@ -1820,6 +1711,7 @@ class MetadataIntelligenceService:
             cancelled,
             applied_with_gaps,
             source_fallback,
+            artwork_updated,
         )
 
     def process_automatic_queue(
@@ -1836,17 +1728,23 @@ class MetadataIntelligenceService:
             return IntelligenceRunResult(None, 0, 0, 0, 0, 0)
         db = self._worker_database()
         try:
+            resumed = 0
+            if self._settings()["metadata_fill_missing_artwork_enabled"]:
+                from .accepted_artwork import resume_fronts
+
+                resumed = resume_fronts(self, db, cancel_event)
             row = db.conn.execute(
                 "SELECT status FROM metadata_intelligence_jobs WHERE id=?",
                 (AUTOMATIC_IMPORT_JOB_ID,),
             ).fetchone()
             if row is None:
-                return IntelligenceRunResult(AUTOMATIC_IMPORT_JOB_ID, 0, 0, 0, 0, 0)
+                return IntelligenceRunResult(job_id, 0, 0, 0, 0, 0, artwork_updated=resumed)
             if str(row["status"]) in {"created", "analyzing", "applying"}:
                 MetadataIntelligenceJobStore(db).recover_interrupted(
                     AUTOMATIC_IMPORT_JOB_ID
                 )
-            return self._run_job(db, AUTOMATIC_IMPORT_JOB_ID, cancel_event=cancel_event)
+            result = self._run_job(db, AUTOMATIC_IMPORT_JOB_ID, cancel_event=cancel_event)
+            return dataclasses.replace(result, artwork_updated=result.artwork_updated + resumed)
         finally:
             db.close()
 

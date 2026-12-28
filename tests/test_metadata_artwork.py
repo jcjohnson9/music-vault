@@ -92,6 +92,25 @@ class _Response:
         self.closed = True
 
 
+def test_same_artwork_can_arrive_from_separate_workers_without_overwriting(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from music_vault.metadata.artwork import store_art_bytes
+
+    art = prepare_artwork_bytes(_image_bytes())
+    name = art.sha256 + art.extension
+    directory = tmp_path / "fresh" / "manual"
+    with ThreadPoolExecutor(max_workers=5) as workers:
+        paths = set(workers.map(lambda _: store_art_bytes(directory, name, art.data), range(9)))
+    assert paths == {directory / name}
+    assert list(directory.iterdir()) == [directory / name]
+    with pytest.raises(ArtworkError, match="collision"):
+        store_art_bytes(directory, name, b"different")
+    assert (directory / name).read_bytes() == art.data
+    with pytest.raises(ArtworkError):
+        store_art_bytes(directory, "../" + name, art.data)
+    assert not (directory.parent / name).exists()
+
+
 class _Session:
     def __init__(self, responses):
         self.responses = list(responses)
@@ -123,13 +142,32 @@ def test_cover_provider_validates_and_returns_image():
     provider = CoverArtArchiveProvider(session=session, resolver=_resolver)
     result = provider.fetch(RELEASE_ID)
     assert result and result.extension == ".png"
+    assert session.calls[0][0].endswith(f"/release/{RELEASE_ID}/front-1200")
     assert session.trust_env is False
     assert session.calls[0][1]["allow_redirects"] is False
 
 
 def test_cover_provider_missing_art_returns_none():
-    provider = CoverArtArchiveProvider(session=_Session([_Response(status=404)]), resolver=_resolver)
+    session = _Session([_Response(status=404), _Response(status=404)])
+    provider = CoverArtArchiveProvider(session=session, resolver=_resolver)
     assert provider.fetch(RELEASE_ID) is None
+    assert [url for url, _ in session.calls] == [
+        f"https://coverartarchive.org/release/{RELEASE_ID}/front-{size}" for size in (1200, 500)
+    ]
+
+
+def test_front_fallback_does_not_change_edition_or_retry_service_failure():
+    payload = _image_bytes()
+    missing = _Response(status=404)
+    small = _Response(body=payload, headers={"Content-Type": "image/png"})
+    session = _Session([missing, small])
+    assert CoverArtArchiveProvider(session=session, resolver=_resolver).fetch(RELEASE_ID).data == payload
+    assert missing.closed and small.closed
+    assert all(f"/release/{RELEASE_ID}/" in url for url, _ in session.calls)
+    throttled = _Session([_Response(status=429)])
+    with pytest.raises(ArtworkError, match="provider_unavailable"):
+        CoverArtArchiveProvider(session=throttled, resolver=_resolver).fetch(RELEASE_ID)
+    assert len(throttled.calls) == 1
 
 
 def test_cover_provider_rejects_redirect_domain_and_bad_content():

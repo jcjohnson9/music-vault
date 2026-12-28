@@ -13,7 +13,9 @@ from pathlib import Path
 from mutagen import File as MutagenFile, MutagenError
 from mutagen.id3 import ID3, ID3NoHeaderError
 from mutagen.flac import Picture
-from PySide6.QtGui import QImage
+from music_vault.metadata.artwork import ArtworkError, local_artwork_condition, store_art_bytes
+from music_vault.metadata.display_decoder import read_artwork
+from .library_availability import _probe
 
 from .audio_inspection import is_verified_audio_only_webm
 from .ffmpeg import discover_ffmpeg
@@ -119,84 +121,68 @@ def read_audio_metadata(path: str | Path) -> dict:
     }
 
 
-def _cover_extension(mime: str | None, data: bytes) -> str:
-    mime = (mime or "").lower()
-
-    if "png" in mime or data.startswith(b"\x89PNG"):
-        return ".png"
-
-    if "webp" in mime or (data.startswith(b"RIFF") and data[8:12] == b"WEBP"):
-        return ".webp"
-
-    return ".jpg"
+_COVER_LIMIT = 25 * 1024 * 1024
 
 
 def _save_cover(data: bytes, mime: str | None = None) -> str | None:
-    if not data:
+    # The MIME label can be absent or wrong. Preserve valid original bytes,
+    # never replace, downsample or recompress a cached image during import.
+    if not data or len(data) > _COVER_LIMIT:
         return None
-
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        ext = ".png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        ext = ".jpg"
+    elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        ext = ".webp"
+    else:
+        return None
+    if read_artwork(data, 64).isNull():
+        return None
     digest = hashlib.sha256(data).hexdigest()[:24]
-    ext = _cover_extension(mime, data)
-
-    cover_dir = covers_dir()
-    cover_dir.mkdir(parents=True, exist_ok=True)
-
-    target = cover_dir / f"cover_{digest}{ext}"
-
-    if not target.exists():
-        target.write_bytes(data)
-
-    return str(target.resolve())
+    try:
+        return str(store_art_bytes(covers_dir(), f"cover_{digest}{ext}", data))
+    except ArtworkError:
+        return None
 
 
 def _save_private_cover_reference(path: str | Path | None) -> str | None:
-    """Validate and copy one bounded downloaded thumbnail into private covers."""
-
+    """Copy only an explicitly verified download item, never a folder guess."""
     if not path:
         return None
     try:
-        source = Path(path).expanduser().resolve(strict=True)
-        if not source.is_file() or source.stat().st_size > 25 * 1024 * 1024:
+        source = Path(path)
+        if _probe(source) != "available":
             return None
-        data = source.read_bytes()
-    except (OSError, RuntimeError, ValueError):
-        return None
-    if not data:
-        return None
-    image = QImage.fromData(data)
-    if (
-        image.isNull()
-        or image.width() <= 0
-        or image.height() <= 0
-        or image.width() * image.height() > 100_000_000
-    ):
-        return None
-    try:
+        with source.open("rb") as stream:
+            data = stream.read(_COVER_LIMIT + 1)
         return _save_cover(data, source.suffix)
     except (OSError, RuntimeError, ValueError):
-        # Downloaded artwork is optional. A verified audio import must remain
-        # usable when private cover storage is unavailable.
+        # A cover is optional. A failed image must not invalidate the audio.
         return None
 
 
 def _existing_cover_path(value: object) -> str | None:
-    if not value:
-        return None
-    try:
-        path = Path(str(value)).expanduser().resolve(strict=True)
-        if not path.is_file() or not 0 < path.stat().st_size <= 25 * 1024 * 1024:
-            return None
-        image = QImage.fromData(path.read_bytes())
-    except (OSError, RuntimeError, ValueError):
-        return None
-    if (
-        image.isNull()
-        or image.width() <= 0
-        or image.height() <= 0
-        or image.width() * image.height() > 100_000_000
-    ):
-        return None
-    return str(path)
+    return str(value) if value and not read_artwork(str(value), 64).isNull() else None
+
+
+def _can_fill_cover(value: str | None) -> bool:
+    # A disconnected directory, legacy format or decoder budget is not a
+    # reason to replace an existing image during an unrelated reimport.
+    return not value or (
+        not _existing_cover_path(value) and local_artwork_condition(value) in {"missing", "invalid"}
+    )
+
+
+def _front_picture(pictures) -> str | None:
+    # ID3, FLAC and Ogg share picture types 3 (front) and 0 (untyped).
+    # Never quietly present a back, artist photo, leaflet or disc as a front.
+    candidates = [picture for picture in pictures if getattr(picture, "type", 0) in (0, 3)]
+    for picture in sorted(candidates, key=lambda image: getattr(image, "type", 0) != 3):
+        saved = _save_cover(picture.data, picture.mime)
+        if saved:
+            return saved
+    return None
 
 
 def extract_embedded_cover(path: str | Path) -> str | None:
@@ -210,8 +196,7 @@ def extract_embedded_cover(path: str | Path) -> str | None:
             apic_frames = tags.getall("APIC")
 
             if apic_frames:
-                frame = apic_frames[0]
-                return _save_cover(frame.data, frame.mime)
+                return _front_picture(apic_frames)
         except ID3NoHeaderError:
             pass
         except Exception:
@@ -223,8 +208,7 @@ def extract_embedded_cover(path: str | Path) -> str | None:
             audio = MutagenFile(str(path))
 
             if getattr(audio, "pictures", None):
-                picture = audio.pictures[0]
-                return _save_cover(picture.data, picture.mime)
+                return _front_picture(audio.pictures)
         except Exception:
             pass
 
@@ -241,16 +225,23 @@ def extract_embedded_cover(path: str | Path) -> str | None:
         covr = tags.get("covr")
 
         if covr:
-            cover = covr[0]
-            return _save_cover(bytes(cover), "image/png" if getattr(cover, "imageformat", None) == 14 else "image/jpeg")
+            for cover in covr:
+                if saved := _save_cover(bytes(cover)):
+                    return saved
 
         # OGG/OPUS/Vorbis
         block = tags.get("metadata_block_picture")
 
         if block:
-            raw = base64.b64decode(block[0])
-            picture = Picture(raw)
-            return _save_cover(picture.data, picture.mime)
+            pictures = []
+            for encoded in block[:16]:
+                if len(encoded) > (_COVER_LIMIT + 65536) * 4 // 3:
+                    continue
+                try:
+                    pictures.append(Picture(base64.b64decode(encoded, validate=True)))
+                except (ValueError, MutagenError):
+                    continue
+            return _front_picture(pictures)
 
     except Exception:
         return None
@@ -321,8 +312,8 @@ def import_file(
     # The displayed image is not an embedded observation. In particular, a
     # manual or catalogue choice must never become its own Reset fallback.
     cover_path = None
-    if not _protected_art(existing) and not (
-        existing is not None and _existing_cover_path(existing["cover_path"])
+    if not _protected_art(existing) and (
+        existing is None or _can_fill_cover(existing["cover_path"])
     ):
         cover_path = extract_embedded_cover(path)
         if cover_path is None and source is not None:
@@ -522,7 +513,8 @@ def import_folder(
 
 
 def _refresh_one_cover(db, row) -> bool:
-    if _protected_art(row):
+    if _protected_art(row) or (row["cover_path"]
+            and local_artwork_condition(row["cover_path"]) in {"unavailable", "over_limit", "unsupported"}):
         return False
     path = Path(row["path"])
     if not path.is_file() or _redirected(path):

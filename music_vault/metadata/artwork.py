@@ -5,6 +5,7 @@ import ipaddress
 import os
 import re
 import socket
+import stat
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 from PySide6.QtGui import QImage, QImageReader, QImageWriter
 
+from music_vault.core.library_availability import _linked, _local_drive, _probe
 from music_vault.core.paths import cover_art_archive_dir, manual_covers_dir
 from music_vault.core.runtime_policy import runtime_policy_for
 from music_vault.version import user_agent
@@ -251,18 +253,113 @@ def prepare_artwork_bytes(
 
 
 def prepare_local_artwork(path: str | Path) -> PreparedArtwork:
-    source = Path(path)
+    source = Path(path).absolute()
+    if _probe(source) != "available":
+        raise ArtworkError("artwork_unavailable")
     try:
-        size = source.stat().st_size
-    except OSError as exc:
-        raise ArtworkError("artwork_unavailable") from exc
-    if size <= 0 or size > MAX_ARTWORK_BYTES:
-        raise ArtworkError("artwork_size_rejected")
-    try:
-        payload = source.read_bytes()
+        with source.open("rb") as stream:
+            payload = stream.read(MAX_ARTWORK_BYTES + 1)
     except OSError as exc:
         raise ArtworkError("artwork_unavailable") from exc
     return prepare_artwork_bytes(payload)
+
+
+def unsupported_artwork_signature(payload: bytes) -> bool:
+    """Some existing images are outside the allowlist for *new* artwork.
+
+    They are not evidence of a gap. In particular, a working legacy BMP
+    or GIF must not be traded for a network image on a decoder mismatch.
+    """
+    return payload.startswith((
+        b"BM", b"GIF87a", b"GIF89a", b"II*\x00", b"MM\x00*", b"\x00\x00\x01\x00",
+    )) or payload[4:8] == b"ftyp"
+
+
+def local_artwork_condition(reference: str | Path | None) -> str:
+    """A disconnected parent, blocked file or decoder budget is not a gap."""
+    if not reference or not str(reference).strip():
+        return "missing"
+    path = Path(reference)
+    state = _probe(path)
+    if state != "available":
+        return "missing" if state == "missing" else "unavailable"
+    try:
+        with path.open("rb") as stream:
+            payload = stream.read(MAX_ARTWORK_BYTES + 1)
+        if not payload:
+            return "invalid"
+        if len(payload) > MAX_ARTWORK_BYTES:
+            return "over_limit"
+        if unsupported_artwork_signature(payload):
+            return "unsupported"
+        prepare_artwork_bytes(payload)
+    except OSError:
+        return "unavailable"
+    except ArtworkError as exc:
+        if str(exc) in {"artwork_size_rejected", "artwork_dimensions_rejected"}:
+            return "over_limit"
+        return "invalid"
+    return "valid"
+
+
+def private_art_directory(folder: Path) -> Path:
+    """Create one component at a time, refusing redirected cache paths."""
+    location = folder.absolute()
+    if (not location.name or str(location).startswith(("\\\\", "//"))
+            or not _local_drive(location.anchor)
+            or any(name == ".." or ":" in name for name in location.parts[1:])):
+        raise ArtworkError("artwork_cache_unavailable")
+    try:
+        for directory in (*reversed(location.parents), location):
+            try:
+                info = directory.lstat()
+            except FileNotFoundError:
+                directory.mkdir(exist_ok=True)
+                info = directory.lstat()
+            if _linked(info) or not stat.S_ISDIR(info.st_mode):
+                raise ArtworkError("artwork_cache_unavailable")
+    except OSError as exc:
+        raise ArtworkError("artwork_cache_unavailable") from exc
+    return location
+
+
+def store_art_bytes(folder: Path, filename: str, payload: bytes) -> Path:
+    """Publish a completed, private cache object without replacing any file."""
+    if not re.fullmatch(r"(?:cover_[0-9a-f]{24}|[0-9a-f]{64})\.(?:png|jpg|webp)", filename):
+        raise ArtworkError("artwork_cache_unavailable")
+    destination = private_art_directory(folder) / filename
+
+    def verify_existing() -> None:
+        if _probe(destination) != "available":
+            raise ArtworkError("artwork_cache_unavailable")
+        with destination.open("rb") as stream:
+            if stream.read(len(payload) + 1) != payload:
+                raise ArtworkError("artwork_hash_collision")
+
+    try:
+        if _probe(destination) != "missing":
+            verify_existing()
+            return destination
+        temporary = destination.with_name(f".{uuid.uuid4().hex}.tmp")
+        owned = temporary.open("xb")
+        try:
+            with owned as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Windows rename never replaces an existing file. A hard link
+            # gives us the equivalent exclusive publication on POSIX.
+            if os.name == "nt":
+                os.rename(temporary, destination)
+            else:
+                os.link(temporary, destination)
+        except FileExistsError:
+            verify_existing()
+        finally:
+            temporary.unlink(missing_ok=True)
+    except OSError as exc:
+        raise ArtworkError("artwork_cache_unavailable") from exc
+    return destination
 
 
 def store_prepared_artwork(
@@ -276,26 +373,10 @@ def store_prepared_artwork(
         folder = cover_art_archive_dir()
     else:
         raise ArtworkError("artwork_provider_rejected")
-    folder.mkdir(parents=True, exist_ok=True)
-    destination = folder / f"{artwork.sha256}{artwork.extension}"
-    if destination.exists():
-        try:
-            if destination.read_bytes() == artwork.data:
-                return destination.resolve()
-        except OSError as exc:
-            raise ArtworkError("artwork_cache_unavailable") from exc
-        raise ArtworkError("artwork_hash_collision")
-    temporary = folder / f".{artwork.sha256}.{uuid.uuid4().hex}.tmp"
-    try:
-        temporary.write_bytes(artwork.data)
-        os.replace(temporary, destination)
-    except OSError as exc:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise ArtworkError("artwork_cache_unavailable") from exc
-    return destination.resolve()
+    verified = prepare_artwork_bytes(artwork.data, artwork.mime_type)
+    if verified != artwork:
+        raise ArtworkError("artwork_validation_mismatch")
+    return store_art_bytes(folder, f"{verified.sha256}{verified.extension}", verified.data)
 
 
 def _global_address(value: str) -> bool:
@@ -395,6 +476,8 @@ class CoverArtArchiveProvider:
         length = response.headers.get("Content-Length")
         if length:
             try:
+                if int(length) < 0:
+                    raise ArtworkError("artwork_content_length_invalid")
                 if int(length) > MAX_ARTWORK_BYTES:
                     raise ArtworkError("artwork_response_too_large")
             except ValueError as exc:
@@ -411,9 +494,17 @@ class CoverArtArchiveProvider:
         release_id = self._release_id(release_id)
         # Block optional provider work before URL validation reaches DNS.
         session = self._network_session()
+        # Never fall back to a different edition, release group or search.
+        # Only a genuine missing size merits a second request.
+        image = self._front(session, release_id, 1200)
+        if image is None:
+            image = self._front(session, release_id, 500)
+        return image
+
+    def _front(self, session, release_id: str, size: int) -> PreparedArtwork | None:
         import requests
 
-        current_url = f"https://coverartarchive.org/release/{release_id}/front-500"
+        current_url = f"https://coverartarchive.org/release/{release_id}/front-{size}"
         for redirect_count in range(MAX_REDIRECTS + 1):
             current_url = validate_cover_art_url(current_url, resolver=self.resolver)
             try:

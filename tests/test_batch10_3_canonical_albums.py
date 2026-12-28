@@ -868,8 +868,12 @@ def test_one_membership_per_track_and_representative_cover_is_read_only(tmp_path
     locked_cover = tmp_path / "locked.jpg"
     discogs_cover = tmp_path / "discogs.jpg"
     missing_cover = tmp_path / "missing.jpg"
-    locked_cover.write_bytes(b"locked")
-    discogs_cover.write_bytes(b"discogs")
+    from PySide6.QtGui import QImage
+    test_art = QImage(40, 40, QImage.Format.Format_RGB32)
+    test_art.fill(0xFF998833)
+    assert test_art.save(str(locked_cover))
+    test_art.fill(0xFF335577)
+    assert test_art.save(str(discogs_cover))
     locked = _insert_track(
         db,
         tmp_path / "locked.flac",
@@ -919,6 +923,10 @@ def test_one_membership_per_track_and_representative_cover_is_read_only(tmp_path
     assert representative_album_covers(db.conn, [album_id]) == {
         album_id: str(locked_cover)
     }
+    locked_cover.write_bytes(b"corrupt")
+    assert representative_album_cover(db.conn, album_id) == str(discogs_cover)
+    discogs_cover.unlink()
+    assert representative_album_cover(db.conn, album_id) is None
     assert db.conn.total_changes == before
     assert [
         str(row[0]) for row in db.conn.execute("SELECT cover_path FROM tracks ORDER BY id")

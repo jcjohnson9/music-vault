@@ -7,15 +7,18 @@ import time
 
 from PySide6.QtCore import (
     QAbstractNativeEventFilter, QBuffer, QEvent, QIODevice, QObject,
-    QSize, Qt, QTimer, Slot,
+    QRunnable, QSize, Qt, QThreadPool, QTimer, Signal, Slot,
 )
-from PySide6.QtGui import QImageReader
+from PySide6.QtGui import QImage
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication
 
 from music_vault.core.transport_actions import (
     TransportActions, TransportSnapshot, context_capabilities,
 )
+from music_vault.metadata.display_sources import display_references
+from music_vault.ui.artwork_display import read_artwork
+from music_vault.ui.thumbnail_cache import MasterBinding, ThumbnailCache
 
 
 WM_APPCOMMAND = 0x0319
@@ -66,18 +69,13 @@ class _NativeFilter(QAbstractNativeEventFilter):
             return False, 0
 
 
-def _artwork_png(path) -> bytes:
-    if not path:
-        return b""
-    reader = QImageReader(str(path))
-    size = reader.size()
-    if not size.isValid() or size.width() * size.height() > 64_000_000:
-        return b""
-    reader.setAutoTransform(True)
-    reader.setScaledSize(size.scaled(QSize(512, 512), Qt.AspectRatioMode.KeepAspectRatio))
-    image = reader.read()
+def _artwork_png(source) -> bytes:
+    image = source if isinstance(source, QImage) else read_artwork(source, 512)
     if image.isNull():
         return b""
+    if max(image.width(), image.height()) > 512:
+        image = image.scaled(QSize(512, 512), Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
     buffer = QBuffer()
     buffer.open(QIODevice.OpenModeFlag.WriteOnly)
     try:
@@ -87,6 +85,26 @@ def _artwork_png(path) -> bytes:
         return payload if len(payload) <= 1024 * 1024 else b""
     finally:
         buffer.close()
+
+
+class _ArtworkSignals(QObject):
+    ready = Signal(int, bytes)
+
+
+class _EncodeArtwork(QRunnable):
+    def __init__(self, image, token, signals):
+        super().__init__()
+        self.image, self.token, self.signals = image, token, signals
+
+    def run(self):
+        try:
+            payload = _artwork_png(self.image)
+        except Exception:
+            payload = b""
+        try:
+            self.signals.ready.emit(self.token, payload)
+        except RuntimeError:
+            pass  # The host closed before encoding completed.
 
 
 class WindowsTransportController(QObject):
@@ -116,6 +134,14 @@ class WindowsTransportController(QObject):
         self._metadata_id = None
         self._metadata_dirty = True
         self._metadata = {}
+        self._artwork_token = 0
+        self._artwork_binding = None
+        if self.enabled:
+            cache = getattr(host, "thumbnail_cache", None) or ThumbnailCache(parent=self)
+            self._artwork_binding = MasterBinding(cache, self)
+            self._artwork_binding.changed.connect(self._encode_artwork)
+            self._artwork_signals = _ArtworkSignals(self)
+            self._artwork_signals.ready.connect(self._artwork_ready, Qt.ConnectionType.QueuedConnection)
         self._last_timeline = 0.0
         self._last_position = 0
         self._attach_pending = False
@@ -258,6 +284,27 @@ class WindowsTransportController(QObject):
         self._metadata_dirty = True
         self.schedule_update()
 
+    def _encode_artwork(self, pixmap):
+        self._artwork_token += 1
+        if self.closing or not self._metadata:
+            return
+        if pixmap.isNull():
+            self._artwork_ready(self._artwork_token, b"")
+            return
+        QThreadPool.globalInstance().start(
+            _EncodeArtwork(pixmap.toImage(), self._artwork_token, self._artwork_signals)
+        )
+
+    @Slot(int, bytes)
+    def _artwork_ready(self, token, payload):
+        if (self.closing or token != self._artwork_token or self._metadata_dirty
+                or self._metadata_id != self.host.current_track_id or not self._metadata
+                or self._metadata["artwork"] == payload):
+            return
+        self._metadata["artwork"] = payload
+        self._revision += 1
+        self.schedule_update()
+
     def schedule_update(self, *_args):
         if self.enabled and not self.closing and not self._publish_timer.isActive():
             # setSource emits synchronously between current-ID and label updates.
@@ -286,7 +333,7 @@ class WindowsTransportController(QObject):
                 "artist": str(row["artist"] or ""),
                 "album": str(row["album"] or ""),
                 "album_artist": str(row["album_artist"] or ""),
-                "artwork": _artwork_png(row["cover_path"]),
+                "artwork": b"",
             } if row is not None else {}
             # A failed read must never relabel track A's cached fields as B.
             # Commit the identity and cache together only after all work succeeds.
@@ -294,6 +341,11 @@ class WindowsTransportController(QObject):
             self._metadata_id = track_id
             self._metadata_dirty = False
             self._revision += 1
+            if self._artwork_binding is not None:
+                path = row["cover_path"] if row else None
+                conn = getattr(self.host.db, "conn", None)
+                paths = display_references(conn, track_id, path) if conn is not None else (path,)
+                self._artwork_binding.set_sources(paths)
         state = {
             QMediaPlayer.PlaybackState.PlayingState: "playing",
             QMediaPlayer.PlaybackState.PausedState: "paused",
@@ -351,6 +403,8 @@ class WindowsTransportController(QObject):
 
     def close(self) -> bool:
         self.closing = True
+        if self._artwork_binding is not None:
+            self._artwork_binding.clear()
         self.actions.closed = True
         self._publish_timer.stop()
         self._reattach_timer.stop()

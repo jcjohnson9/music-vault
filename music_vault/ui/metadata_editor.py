@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+import hashlib
+import sqlite3
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -41,6 +41,8 @@ from music_vault.core.audio_quality import (
     normalize_codec,
 )
 from music_vault.core.media_quality_schema import get_track_media_quality
+from music_vault.core.runtime_policy import RuntimePolicy
+from music_vault.metadata.artwork_review import assert_current_image, read_current_image
 from music_vault.metadata.musicbrainz_enricher import (
     LOW_CONFIDENCE_SCORE,
     MetadataCandidate,
@@ -60,6 +62,8 @@ from music_vault.metadata.service import (
     MetadataService,
 )
 from music_vault.ui.icons import ui_icon
+from music_vault.ui.artwork_display import sleeve_pixmap
+from music_vault.ui.artwork_review import ArtworkReviewDialog
 from music_vault.ui.artist_credit_editor import ArtistCreditEditor
 from music_vault.ui.metadata_tasks import MetadataTaskResult, MetadataTaskRunner
 
@@ -499,6 +503,8 @@ class ArtworkFieldEditor(QFrame):
         choose = QPushButton("Choose Local Image")
         choose.setIcon(ui_icon("folder", 16))
         choose.clicked.connect(self.choose_local)
+        self.find_button = QPushButton("Find album art…")
+        self.find_button.setIcon(ui_icon("albums", 16))
         self.clear_button = QPushButton("Clear")
         self.clear_button.setObjectName("GhostButton")
         self.clear_button.clicked.connect(self.clear_artwork)
@@ -512,7 +518,10 @@ class ArtworkFieldEditor(QFrame):
         self.unlock_button.clicked.connect(self.unlock_artwork)
         details.addWidget(title)
         details.addWidget(self.status)
-        details.addWidget(choose)
+        images = QHBoxLayout()
+        images.addWidget(choose)
+        images.addWidget(self.find_button)
+        details.addLayout(images)
         buttons = QHBoxLayout()
         buttons.addWidget(self.clear_button)
         buttons.addWidget(self.unlock_button)
@@ -537,29 +546,20 @@ class ArtworkFieldEditor(QFrame):
         self._set_path_preview(state.value)
 
     def _set_path_preview(self, path: str | None) -> None:
-        pixmap = QPixmap(path) if path and Path(path).is_file() else QPixmap()
-        if pixmap.isNull():
-            self.preview.setPixmap(ui_icon("metadata", 36).pixmap(36, 36))
-        else:
-            self.preview.setPixmap(
-                pixmap.scaled(
-                    108,
-                    108,
-                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
+        try:
+            payload = read_current_image(path)
+        except (StaleMetadataProposal, OSError):
+            payload = None
+        self._image_digest = hashlib.sha256(payload).hexdigest() if payload is not None else None
+        pixmap = sleeve_pixmap(payload, 108, dpr=self.preview.devicePixelRatioF(), radius=6)
+        self.preview.setPixmap(pixmap if not pixmap.isNull() else ui_icon("metadata", 36).pixmap(36, 36))
+
+    def assert_current(self, *, undo=False) -> None:
+        assert_current_image(self.state.value, self._image_digest, undo=undo)
 
     def _set_prepared_preview(self, prepared: PreparedArtwork) -> None:
-        pixmap = QPixmap()
-        pixmap.loadFromData(QByteArray(prepared.data))
         self.preview.setPixmap(
-            pixmap.scaled(
-                108,
-                108,
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation,
-            )
+            sleeve_pixmap(prepared.data, 108, dpr=self.preview.devicePixelRatioF(), radius=6)
         )
 
     def choose_local(self) -> None:
@@ -607,6 +607,7 @@ class _PendingCandidateApply:
 
 class MetadataEditorDialog(QDialog):
     metadata_changed = Signal(object)
+    applied_batch = Signal(object)
 
     def __init__(
         self,
@@ -616,6 +617,7 @@ class MetadataEditorDialog(QDialog):
         *,
         musicbrainz_provider: MusicBrainzProvider | None = None,
         cover_provider: CoverArtArchiveProvider | None = None,
+        runtime_policy: RuntimePolicy | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("MetadataEditorDialog")
@@ -628,8 +630,10 @@ class MetadataEditorDialog(QDialog):
         self._metadata_revision = service.metadata_state_fingerprint(track_id)
         self.snapshot = service.snapshot(track_id)
         self.artist_credit_service = ArtistCreditService(service.conn)
-        self.musicbrainz_provider = musicbrainz_provider or MusicBrainzProvider()
-        self.cover_provider = cover_provider or CoverArtArchiveProvider()
+        self.runtime_policy = runtime_policy or getattr(parent, "runtime_policy", None) or RuntimePolicy.from_environment()
+        self.musicbrainz_provider = musicbrainz_provider
+        self.cover_provider = cover_provider
+        self.artwork_review = None
         self.task_runner = MetadataTaskRunner(self)
         self.task_runner.completed.connect(self._task_completed)
         self._active_search_id: int | None = None
@@ -736,10 +740,10 @@ class MetadataEditorDialog(QDialog):
         )
         layout.addWidget(self.artist_credit_editor)
         self.artwork_editor = ArtworkFieldEditor(self.snapshot.fields["artwork"])
+        self.artwork_editor.find_button.clicked.connect(self.open_artwork_review)
         layout.addWidget(self.artwork_editor)
         self.file_writeback_note = QLabel(
-            "Changes are saved to your Music Vault library. Writing approved changes back "
-            "into audio files will be handled by the audited Batch 7 remediation workflow."
+            "Changes are saved to your Music Vault library only. This editor never writes to audio files."
         )
         self.file_writeback_note.setObjectName("MetadataInfoBanner")
         self.file_writeback_note.setWordWrap(True)
@@ -748,6 +752,28 @@ class MetadataEditorDialog(QDialog):
         scroll.setWidget(body)
         outer.addWidget(scroll)
         return container
+
+    def open_artwork_review(self) -> None:
+        if self._has_manual_draft() or self._active_artwork_id is not None:
+            self.validation_label.setText("Finish your pending edits before reviewing album art.")
+            return
+        if self.artwork_review is not None:
+            self.artwork_review.raise_()
+            return
+        self.validation_label.clear()
+        dialog = ArtworkReviewDialog(
+            self.service, self.track_id, self, runtime_policy=self.runtime_policy,
+            musicbrainz_provider=self.musicbrainz_provider, cover_provider=self.cover_provider,
+        )
+        self.artwork_review = dialog
+        dialog.applied_batch.connect(self._artwork_updated)
+        dialog.finished.connect(lambda _result: setattr(self, "artwork_review", None))
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+
+    def _artwork_updated(self, changes) -> None:
+        self._refresh_editor_state()
+        self.applied_batch.emit(changes)
 
     def _build_sources_tab(self) -> QWidget:
         tab = QWidget()
@@ -1053,6 +1079,9 @@ class MetadataEditorDialog(QDialog):
         query_row.addWidget(self.search_button, 0, 2, 2, 1)
         layout.addLayout(query_row)
         self.search_status = QLabel("No search has been run.")
+        if self.runtime_policy.startup_provider_work_deferred:
+            self.search_button.setEnabled(False)
+            self.search_status.setText("Online search is disabled for this launch.")
         self.search_status.setObjectName("MutedLabel")
         self.search_status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.search_status)
@@ -1170,6 +1199,7 @@ class MetadataEditorDialog(QDialog):
                 raise ValueError("At least one primary artist credit is required.")
             art_action = self.artwork_editor.pending_action
             if art_action is not None:
+                self.artwork_editor.assert_current()
                 if art_action.action == "prepared_artwork":
                     prepared = self.artwork_editor.prepared_artwork
                     if prepared is None:
@@ -1215,6 +1245,8 @@ class MetadataEditorDialog(QDialog):
         self._update_candidate_preview()
 
     def start_musicbrainz_search(self) -> None:
+        if self.runtime_policy.startup_provider_work_deferred or self._closed:
+            return
         title = self.search_title.text().strip()
         artist = self.search_artist.text().strip() or None
         if not title:
@@ -1228,9 +1260,10 @@ class MetadataEditorDialog(QDialog):
         self.search_status.setText("Searching MusicBrainz…")
         self.search_button.setEnabled(False)
         self.apply_candidate_button.setEnabled(False)
+        provider = self.musicbrainz_provider or MusicBrainzProvider()
         self._active_search_id = self.task_runner.submit(
             "musicbrainz_search",
-            lambda cancel: self.musicbrainz_provider.search(
+            lambda cancel: provider.search(
                 title,
                 artist,
                 cancel_event=cancel,
@@ -1346,6 +1379,8 @@ class MetadataEditorDialog(QDialog):
         )
 
     def apply_selected_candidate(self) -> None:
+        if self.runtime_policy.startup_provider_work_deferred or self._closed:
+            return
         if self._has_manual_draft():
             self.search_status.setText("Save or discard your unsaved edits before applying a candidate.")
             return
@@ -1396,9 +1431,10 @@ class MetadataEditorDialog(QDialog):
             self.apply_candidate_button.setEnabled(False)
             self.search_button.setEnabled(False)
             self.search_status.setText("Retrieving selected candidate artwork…")
+            provider = self.cover_provider or CoverArtArchiveProvider()
             self._active_artwork_id = self.task_runner.submit(
                 "candidate_artwork",
-                lambda _cancel: self.cover_provider.fetch_and_store(candidate.release_id),
+                lambda _cancel: provider.fetch_and_store(candidate.release_id),
             )
             return
         self._commit_candidate(pending, None)
@@ -1417,6 +1453,8 @@ class MetadataEditorDialog(QDialog):
             )
             return
         try:
+            if artwork_path is not None:
+                self.artwork_editor.assert_current()
             result = self.service.apply_confirmed_candidate(
                 self.track_id,
                 pending.values,
@@ -1462,10 +1500,14 @@ class MetadataEditorDialog(QDialog):
             values = (group.changed_at, group.actor, group.reason.replace("_", " "), fields)
             for column, value in enumerate(values):
                 self.history_table.setItem(row, column, QTableWidgetItem(value))
-        self.undo_button.setEnabled(self.service.preview_undo(self.track_id) is not None)
+        self._reviewed_undo = self.service.preview_undo(self.track_id)
+        self.undo_button.setEnabled(self._reviewed_undo is not None)
 
     def undo_last_change(self) -> None:
-        group = self.service.preview_undo(self.track_id)
+        if self._has_manual_draft():
+            self.validation_label.setText("Save or discard your edits before using Undo.")
+            return
+        group = self._reviewed_undo
         if group is None:
             return
         fields = ", ".join(FIELD_LABELS[entry.field_name] for entry in group.entries)
@@ -1479,8 +1521,10 @@ class MetadataEditorDialog(QDialog):
         if answer != QMessageBox.StandardButton.Yes:
             return
         try:
-            result = self.service.undo_last_change(self.track_id)
-        except ValueError:
+            if any(entry.field_name == "artwork" for entry in group.entries):
+                self.artwork_editor.assert_current(undo=True)
+            result = self.service.undo_last_change(self.track_id, expected_group_id=group.change_group_id)
+        except (ValueError, KeyError, sqlite3.Error):
             QMessageBox.warning(
                 self, "Metadata changed",
                 "This metadata or its shared artist/album identity changed after acceptance. "
@@ -1495,6 +1539,8 @@ class MetadataEditorDialog(QDialog):
         """Invalidate queued results before hiding or destroying the dialog."""
 
         self._closed = True
+        if self.artwork_review is not None:
+            self.artwork_review.reject()
         self._active_search_id = None
         self._active_artwork_id = None
         self._pending_candidate = None

@@ -12,13 +12,12 @@ from PySide6.QtCore import (
     QEvent,
     QPropertyAnimation,
     QSignalBlocker,
-    QSize,
     Qt,
     QThread,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QCursor, QImageReader, QKeyEvent, QPixmap
+from PySide6.QtGui import QColor, QCursor, QKeyEvent, QPixmap
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -42,6 +41,8 @@ from PySide6.QtWidgets import (
 
 from music_vault.core.audio_analysis import AudioAnalyzer, AudioFeatures
 from music_vault.lyrics.models import TrackLyricsIdentity
+from music_vault.metadata.display_sources import display_references
+from music_vault.ui.artwork_display import read_artwork, sleeve_pixmap
 from music_vault.ui.components import ElidedLabel, IconButton, VolumeButton
 from music_vault.ui.icons import render_icon_pixmap, ui_icon
 from music_vault.ui.party_lyrics import (
@@ -65,6 +66,7 @@ from music_vault.ui.party_visuals import (
     center_content_bottom,
 )
 from music_vault.ui.theme import COLORS
+from music_vault.ui.thumbnail_cache import MasterBinding, ThumbnailCache
 
 
 PARTY_MODE_CONFIG_VERSION = 2
@@ -274,6 +276,9 @@ class PartyModeWindow(QMainWindow):
         self._palette_to = self._palette
         self._palette_started_at = 0.0
         self._build_ui()
+        cache = getattr(host, "thumbnail_cache", None) or ThumbnailCache(parent=self)
+        self._art_binding = MasterBinding(cache, self)
+        self._art_binding.changed.connect(self._present_artwork)
         mute_signal = getattr(getattr(host, "audio_output", None), "mutedChanged", None)
         if mute_signal is not None:
             mute_signal.connect(self._refresh_volume)
@@ -982,6 +987,8 @@ class PartyModeWindow(QMainWindow):
 
     def _set_track(self, track: object | None) -> None:
         if track is None:
+            self._current_cover_identity = ""
+            self._art_binding.clear()
             self._lyrics_identity = None
             self.lyrics_controller.set_track(None)
             self.title_label.setText("Choose a song to begin")
@@ -1003,6 +1010,7 @@ class PartyModeWindow(QMainWindow):
             album = str(track["album"] or "")
             cover_path = str(track["cover_path"] or "")
         except (KeyError, TypeError, IndexError):
+            self._set_track(None)
             return
         host = self._host()
         player = getattr(host, "player", None) if host is not None else None
@@ -1019,48 +1027,42 @@ class PartyModeWindow(QMainWindow):
         self.title_label.setText(title)
         self.artist_label.setText(artist)
         self.album_label.setText(album)
-        artwork = self._load_bounded_artwork(cover_path)
-        show_artwork = bool(self._settings["party_mode_show_artwork"])
-        if show_artwork and not artwork.isNull():
-            self.overlay_artwork.setPixmap(
-                artwork.scaled(
-                    84,
-                    84,
-                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
+        self._current_cover_identity = cover_path
+        self._request_artwork()
+        self.canvas.set_track_text(title, artist, album)
+
+    def _request_artwork(self):
+        path = self._current_cover_identity
+        if not path or not self._settings["party_mode_show_artwork"] or not self.isVisible():
+            self._art_binding.clear()
+            self._present_artwork(QPixmap())
+            return
+        conn = getattr(getattr(self._host(), "db", None), "conn", None)
+        paths = display_references(conn, self._current_track_id, path) if conn is not None else (path,)
+        edge = round(min(self.width(), self.height()) * self.devicePixelRatioF() * 0.34)
+        self._art_binding.set_sources(paths, edge=edge)
+
+    def _present_artwork(self, artwork):
+        if not artwork.isNull() and self._settings["party_mode_show_artwork"] and self.isVisible():
+            self.overlay_artwork.setPixmap(sleeve_pixmap(
+                artwork, 84, dpr=self.overlay_artwork.devicePixelRatioF(), radius=6,
+            ))
             self.canvas.set_artwork(artwork)
-            self._transition_palette(self._palette_extractor.extract(cover_path))
+            self._transition_palette(self._palette_extractor.extract(artwork.toImage()))
         else:
             self.overlay_artwork.setPixmap(
                 render_icon_pixmap("music-note", 34, COLORS["text_primary"])
             )
             self.canvas.set_artwork(None)
             self._transition_palette(DEFAULT_PARTY_PALETTE)
-        self.canvas.set_track_text(title, artist, album)
 
     @staticmethod
     def _load_bounded_artwork(cover_path: str, edge: int = 1_024) -> QPixmap:
-        if not cover_path or not Path(cover_path).is_file():
-            return QPixmap()
-        reader = QImageReader(cover_path)
-        reader.setAutoTransform(True)
-        size = reader.size()
-        maximum = max(64, min(2_048, int(edge)))
-        if size.isValid() and max(size.width(), size.height()) > maximum:
-            scale = maximum / max(size.width(), size.height())
-            reader.setScaledSize(
-                QSize(
-                    max(1, round(size.width() * scale)),
-                    max(1, round(size.height() * scale)),
-                )
-            )
-        image = reader.read()
-        return QPixmap.fromImage(image) if not image.isNull() else QPixmap()
+        return QPixmap.fromImage(read_artwork(cover_path, edge))
 
     def _transition_palette(self, target: ArtworkPalette) -> None:
         if target == self._palette:
+            self.palette_timer.stop()
             return
         if bool(self._settings["party_mode_reduced_motion"]):
             self.palette_timer.stop()
@@ -1361,7 +1363,18 @@ class PartyModeWindow(QMainWindow):
         self.close()
         self.lyrics_controller.close()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._request_artwork()
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange and hasattr(self, "_art_binding"):
+            self._request_artwork()
+        return handled
+
     def closeEvent(self, event: object) -> None:
+        self._art_binding.clear()
         self.lyrics_controller.suspend()
         self._disconnect_player_signals()
         self._overlay_hovered = False
@@ -1383,6 +1396,8 @@ class PartyModeWindow(QMainWindow):
     def hideEvent(self, event: object) -> None:
         """Suspend all Party Mode work whenever the top-level surface is hidden."""
 
+        self._art_binding.clear()
+        self.canvas.set_artwork(None)
         self.lyrics_controller.suspend()
         self._disconnect_player_signals()
         self._overlay_hovered = False

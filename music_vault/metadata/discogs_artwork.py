@@ -24,6 +24,9 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
+from PySide6.QtCore import QLockFile
+
+from music_vault.core.library_availability import _probe
 
 from music_vault.core.paths import discogs_covers_dir
 from music_vault.core.runtime_policy import runtime_policy_for
@@ -33,7 +36,9 @@ from music_vault.metadata.artwork import (
     ArtworkError,
     PreparedArtwork,
     prepare_artwork_bytes,
-    prepare_local_artwork,
+    local_artwork_condition,
+    private_art_directory,
+    store_art_bytes,
 )
 from music_vault.metadata.providers import ProviderArtworkCandidate
 from music_vault.metadata.providers.discogs import (
@@ -43,6 +48,7 @@ from music_vault.metadata.providers.discogs import (
 
 
 DISCOGS_ARTWORK_CACHE_SCHEMA_VERSION = 1
+MAX_INDEX_BYTES = 16 * 1024 * 1024
 DISCOGS_IMAGE_HOSTS = frozenset({"i.discogs.com", "api-img.discogs.com"})
 DISCOGS_PAGE_HOSTS = frozenset({"discogs.com", "www.discogs.com"})
 DISCOGS_ARTWORK_MAX_AGE = timedelta(hours=6)
@@ -207,16 +213,8 @@ def is_true_artwork_gap(
 
     if manual or locked:
         return False
-    if placeholder:
-        return True
-    text = str(cover_path or "").strip()
-    if not text:
-        return True
-    try:
-        prepare_local_artwork(Path(text))
-    except ArtworkError:
-        return True
-    return False
+    state = local_artwork_condition(cover_path)
+    return state in {"missing", "invalid"} or (placeholder and state == "valid")
 
 
 class DiscogsArtworkCache:
@@ -231,10 +229,8 @@ class DiscogsArtworkCache:
         clock: Callable[[], datetime] = _utc_now,
         max_age: timedelta = DISCOGS_ARTWORK_MAX_AGE,
     ) -> None:
-        self.root = Path(root if root is not None else discogs_covers_dir()).expanduser().resolve()
-        self.index_path = (self.root / "index.json").resolve()
-        if self.index_path.parent != self.root:
-            raise ValueError("Discogs artwork index must remain inside its cache root.")
+        self.root = Path(root if root is not None else discogs_covers_dir()).expanduser().absolute()
+        self.index_path = self.root / "index.json"
         self.session = session
         if self.session is not None:
             self.session.trust_env = False
@@ -243,7 +239,6 @@ class DiscogsArtworkCache:
         self.max_age = min(max_age, DISCOGS_ARTWORK_MAX_AGE)
         if self.max_age <= timedelta(0):
             raise ValueError("Discogs artwork max_age must be positive.")
-        self._manifest: dict[str, Any] | None = None
         self._lock = threading.RLock()
 
     def _network_session(self) -> requests.Session:
@@ -257,45 +252,66 @@ class DiscogsArtworkCache:
     def _empty_manifest(self) -> dict[str, Any]:
         return {"schema_version": DISCOGS_ARTWORK_CACHE_SCHEMA_VERSION, "entries": {}}
 
-    def _load(self) -> dict[str, Any]:
-        if self._manifest is not None:
-            return self._manifest
+    def _load(self, *, for_update: bool = False) -> dict[str, Any]:
+        # Cache instances and processes may outlive another writer. Never
+        # rewrite from a stale view or mistake an unreadable index for empty.
         try:
-            if self.index_path.stat().st_size > 2 * 1024 * 1024:
+            state = _probe(self.index_path)
+            if state == "missing":
+                return self._empty_manifest()
+            if state != "available":
+                raise ValueError("unavailable manifest")
+            with self.index_path.open("rb") as stream:
+                contents = stream.read(MAX_INDEX_BYTES + 1)
+            if len(contents) > MAX_INDEX_BYTES:
                 raise ValueError("oversized manifest")
-            payload = json.loads(self.index_path.read_text(encoding="utf-8"))
-            if (
-                not isinstance(payload, dict)
-                or payload.get("schema_version") != DISCOGS_ARTWORK_CACHE_SCHEMA_VERSION
-                or not isinstance(payload.get("entries"), dict)
-            ):
+            payload = json.loads(contents.decode("utf-8"))
+            if (not isinstance(payload, dict)
+                    or type(payload.get("schema_version")) is not int
+                    or payload["schema_version"] != DISCOGS_ARTWORK_CACHE_SCHEMA_VERSION
+                    or not isinstance(payload.get("entries"), dict)
+                    or any(not isinstance(entry, dict) or entry.get("release_id") != key
+                           for key, entry in payload["entries"].items())):
                 raise ValueError("unsupported manifest")
-            self._manifest = payload
-        except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
-            self._manifest = self._empty_manifest()
-        return self._manifest
+            return payload
+        except (OSError, ValueError, RecursionError) as exc:
+            if for_update:
+                raise DiscogsArtworkError("discogs_artwork_index_unavailable") from exc
+            return self._empty_manifest()
 
-    def _write_manifest(self) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
+    def _update_index(self, release_id: str, entry: dict[str, Any]) -> None:
+        # Cross-process lock covers just the read/merge/publish, never a fetch.
+        lock = QLockFile(str(self.index_path.with_suffix(".lock")))
+        if not lock.tryLock(2000):
+            raise DiscogsArtworkError("discogs_artwork_index_busy")
         temporary = self.root / f".index-{uuid.uuid4().hex}.tmp"
+        owned = False
         try:
-            with temporary.open("w", encoding="utf-8", newline="\n") as stream:
-                json.dump(self._load(), stream, indent=2, sort_keys=True, ensure_ascii=False)
-                stream.write("\n")
+            index = self._load(for_update=True)
+            index["entries"][release_id] = entry
+            body = json.dumps(index, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            encoded = (body + "\n").encode("utf-8")
+            if len(encoded) > MAX_INDEX_BYTES:
+                raise DiscogsArtworkError("discogs_artwork_index_limit")
+            with temporary.open("xb") as stream:
+                owned = True
+                stream.write(encoded)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.index_path)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise DiscogsArtworkError("discogs_artwork_cache_unavailable") from exc
         finally:
-            temporary.unlink(missing_ok=True)
+            lock.unlock()
+            if owned:
+                temporary.unlink(missing_ok=True)
 
     def _safe_cache_path(self, value: object) -> Path | None:
         name = str(value or "")
-        if not name or Path(name).name != name or name in {".", "..", "index.json"}:
+        if not re.fullmatch(r"[0-9a-f]{64}\.(png|jpg|webp)", name):
             return None
-        path = (self.root / name).resolve()
-        return path if path.parent == self.root else None
+        path = self.root / name
+        return path if _probe(path) == "available" else None
 
     @staticmethod
     def _validated_prepared(payload: bytes, content_type: str) -> PreparedArtwork:
@@ -319,11 +335,15 @@ class DiscogsArtworkCache:
         *,
         require_fresh: bool,
     ) -> DiscogsArtworkRecord | None:
+        if raw.get("release_id") != release_id:
+            return None
         fetched = _parse_iso(raw.get("fetched_at"))
         validated_at = _parse_iso(raw.get("last_validated_at"))
         if fetched is None or validated_at is None:
             return None
         now = self.clock().astimezone(timezone.utc)
+        if fetched > validated_at or validated_at > now:
+            return None
         if require_fresh and now - validated_at > self.max_age:
             return None
         path = self._safe_cache_path(raw.get("cache_file"))
@@ -337,7 +357,8 @@ class DiscogsArtworkCache:
             raw.get("provider_page_url"), release_id
         )
         try:
-            payload = path.read_bytes()
+            with path.open("rb") as stream:
+                payload = stream.read(MAX_ARTWORK_BYTES + 1)
         except OSError:
             return None
         prepared = self._validated_prepared(payload, str(raw.get("mime_type") or ""))
@@ -470,33 +491,18 @@ class DiscogsArtworkCache:
     ) -> DiscogsArtworkRecord:
         release_id = str(candidate.release_id).strip()
         source_url = validate_discogs_image_url(candidate.source_url, resolve_dns=False)
+        validated_source_url = validate_discogs_image_url(validated_source_url, resolve_dns=False)
         provider_page_url = validate_discogs_release_url(
             candidate.provider_page_url, release_id
         )
-        self.root.mkdir(parents=True, exist_ok=True)
-        destination = (self.root / f"{prepared.sha256}{prepared.extension}").resolve()
-        if destination.parent != self.root:
-            raise DiscogsArtworkError("discogs_artwork_cache_unavailable")
-        if destination.exists():
-            if destination.is_symlink():
-                raise DiscogsArtworkError("discogs_artwork_cache_unavailable")
-            try:
-                if destination.read_bytes() != prepared.data:
-                    raise DiscogsArtworkError("discogs_artwork_hash_collision")
-            except OSError as exc:
-                raise DiscogsArtworkError("discogs_artwork_cache_unavailable") from exc
-        else:
-            temporary = self.root / f".{prepared.sha256}-{uuid.uuid4().hex}.tmp"
-            try:
-                with temporary.open("wb") as stream:
-                    stream.write(prepared.data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, destination)
-            except OSError as exc:
-                raise DiscogsArtworkError("discogs_artwork_cache_unavailable") from exc
-            finally:
-                temporary.unlink(missing_ok=True)
+        try:
+            destination = store_art_bytes(
+                self.root, f"{prepared.sha256}{prepared.extension}", prepared.data,
+            )
+        except ArtworkError as exc:
+            code = ("discogs_artwork_hash_collision" if str(exc) == "artwork_hash_collision"
+                    else "discogs_artwork_cache_unavailable")
+            raise DiscogsArtworkError(code) from exc
 
         now = _iso(self.clock())
         raw = {
@@ -514,8 +520,7 @@ class DiscogsArtworkCache:
             "attribution_text": DISCOGS_ATTRIBUTION_TEXT,
             "attribution_state": ATTRIBUTION_STATE,
         }
-        self._load()["entries"][release_id] = raw
-        self._write_manifest()
+        self._update_index(release_id, raw)
         return DiscogsArtworkRecord(
             destination,
             release_id,
@@ -602,6 +607,11 @@ class DiscogsArtworkCache:
             cached = self.lookup(candidate)
             if cached is not None:
                 return cached
+            try:
+                private_art_directory(self.root)
+            except ArtworkError as exc:
+                raise DiscogsArtworkError("discogs_artwork_cache_unavailable") from exc
+            self._load(for_update=True)
             prepared, final_url = self._download(source_url)
             return self._store(
                 candidate, prepared, validated_source_url=final_url

@@ -11,6 +11,8 @@ from music_vault.core import importer
 from music_vault.core.db import MusicVaultDB
 from music_vault.core.playlist_membership import PlaylistMembershipService
 from music_vault.core.sync_sources import DESTINATION_PLAYLIST, SyncSourceService
+from music_vault.metadata.artwork import prepare_local_artwork
+from music_vault.metadata.discogs_artwork import DiscogsArtworkRecord
 from music_vault.metadata.intelligence import MetadataIntelligenceService
 from music_vault.metadata.intelligence_schema import MetadataIntelligenceJobStore
 from music_vault.metadata.musicbrainz_enricher import MetadataCandidate
@@ -714,7 +716,7 @@ def test_gap_art_is_applied_but_valid_existing_art_is_preserved(tmp_path: Path):
     existing.fill(QColor("#22aa66"))
     assert existing.save(str(existing_path), "PNG")
     replacement_path = tmp_path / "discogs-replacement.png"
-    replacement = QImage(4, 4, QImage.Format.Format_RGB32)
+    replacement = QImage(600, 600, QImage.Format.Format_RGB32)
     replacement.fill(QColor("#805cff"))
     assert replacement.save(str(replacement_path), "PNG")
 
@@ -728,13 +730,17 @@ def test_gap_art_is_applied_but_valid_existing_art_is_preserved(tmp_path: Path):
         provider_page_url="https://www.discogs.com/release/202",
         release_id="202",
         image_type="front",
-        width=4,
-        height=4,
+        width=600,
+        height=600,
     )
     candidate = discogs_candidate(artwork=artwork)
-    record = SimpleNamespace(
-        path=replacement_path,
-        provider_page_url="https://www.discogs.com/release/202",
+    prepared = prepare_local_artwork(replacement_path)
+    replacement_path = tmp_path / (prepared.sha256 + prepared.extension)
+    replacement_path.write_bytes(prepared.data)
+    record = DiscogsArtworkRecord(
+        replacement_path, "202", prepared.sha256, prepared.mime_type, 600, 600,
+        artwork.source_url, artwork.source_url, artwork.provider_page_url,
+        "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z",
     )
     stores = []
 
@@ -764,6 +770,7 @@ def test_gap_art_is_applied_but_valid_existing_art_is_preserved(tmp_path: Path):
     }
     assert rows[gap_id] == "filled"
     assert rows[existing_id] == "preserved_existing"
-    assert len(stores) == 2
-    assert stores[1].calls[0][1]["current_cover_path"] == str(existing_path)
+    assert result.artwork_updated == 1
+    assert len(stores) == 1  # No thumbnail-replacement consent: not even a lookup.
+    assert stores[0].calls[0][1]["current_cover_path"] is None
     db.close()

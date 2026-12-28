@@ -17,6 +17,7 @@ METADATA_INTELLIGENCE_DEFAULTS = {
     "metadata_musicbrainz_secondary_enabled": True,
     "metadata_writeback_enabled": False,
     "metadata_fill_missing_artwork_enabled": False,
+    "metadata_upgrade_source_thumbnails_enabled": False,
     "metadata_scan_existing_after_setup": False,
     "metadata_intelligence_consent_version": 0,
     "metadata_discogs_consent_version": 0,
@@ -38,6 +39,7 @@ def normalize_metadata_intelligence_settings(config: Mapping[str, object]) -> di
         "metadata_musicbrainz_secondary_enabled",
         "metadata_writeback_enabled",
         "metadata_fill_missing_artwork_enabled",
+        "metadata_upgrade_source_thumbnails_enabled",
         "metadata_scan_existing_after_setup",
     ):
         default = bool(METADATA_INTELLIGENCE_DEFAULTS[name])
@@ -70,6 +72,13 @@ def normalize_metadata_intelligence_settings(config: Mapping[str, object]) -> di
     if not discogs_consented:
         normalized["metadata_discogs_enabled"] = False
         normalized["metadata_fill_missing_artwork_enabled"] = False
+    # Past “fill missing” consent must never opt a user into replacing a
+    # perfectly good thumbnail. This choice only applies to display artwork.
+    if not all(normalized[k] for k in (
+        "metadata_intelligence_enabled", "metadata_discogs_enabled",
+        "metadata_fill_missing_artwork_enabled",
+    )):
+        normalized["metadata_upgrade_source_thumbnails_enabled"] = False
     return normalized
 
 

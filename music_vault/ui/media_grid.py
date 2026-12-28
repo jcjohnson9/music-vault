@@ -7,6 +7,7 @@ from typing import Iterable
 
 from PySide6.QtCore import (
     QAbstractListModel,
+    QEvent,
     QModelIndex,
     QPoint,
     QRectF,
@@ -39,6 +40,7 @@ from PySide6.QtWidgets import (
 
 from music_vault.ui.icons import render_icon_pixmap
 from music_vault.ui.theme import COLORS, RADII, TYPOGRAPHY
+from music_vault.ui.thumbnail_cache import make_thumbnail_key
 
 
 class MediaKind(StrEnum):
@@ -82,6 +84,7 @@ class MediaItem:
     image_state: MediaImageState | str = MediaImageState.MISSING
     has_cached_image: bool = False
     source_url: str | None = None
+    cover_alternatives: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         key = str(self.key).strip()
@@ -102,6 +105,8 @@ class MediaItem:
         object.__setattr__(self, "image_state", image_state)
         if self.artwork_path is not None:
             object.__setattr__(self, "artwork_path", str(self.artwork_path))
+        alternatives = tuple(str(path) for path in self.cover_alternatives if path) if kind == MediaKind.ALBUM else ()
+        object.__setattr__(self, "cover_alternatives", alternatives)
 
 
 class MediaGridModel(QAbstractListModel):
@@ -209,7 +214,8 @@ class MediaGridModel(QAbstractListModel):
             raise ValueError("A media item's stable key cannot be replaced in place.")
         previous_item = self._items[row]
         replacement = replace(previous_item, **changes)
-        if replacement.artwork_path != previous_item.artwork_path:
+        if (replacement.artwork_path != previous_item.artwork_path
+                or replacement.cover_alternatives != previous_item.cover_alternatives):
             previous_thumbnail = self._thumbnail_keys.pop(str(key), None)
             if previous_thumbnail is not None:
                 bound_items = self._items_by_thumbnail.get(previous_thumbnail)
@@ -241,6 +247,21 @@ class MediaGridModel(QAbstractListModel):
     def set_thumbnail_generation(self, generation: int) -> None:
         self._thumbnail_generation = int(generation)
 
+    def request_thumbnail(self, item_key: str, logical_size: int, dpr: float) -> None:
+        """Resolve fallbacks only on a worker, and only for requested cards."""
+        item = self.item_for_key(item_key)
+        cache = self._thumbnail_cache
+        if item is None or cache is None or not (item.artwork_path or item.cover_alternatives):
+            return
+        key = make_thumbnail_key(
+            item.artwork_path or item.cover_alternatives[0], logical_size, dpr,
+            "portrait" if item.kind == MediaKind.ARTIST else "square",
+            alternatives=item.cover_alternatives,
+        )
+        self.bind_thumbnail(item_key, key)
+        if cache.peek(key) is None:
+            cache.request_key(key, generation=self._thumbnail_generation)
+
     def bind_thumbnail(self, item_key: str, thumbnail_key: object) -> bool:
         row = self._rows_by_key.get(str(item_key))
         if row is None:
@@ -250,6 +271,8 @@ class MediaGridModel(QAbstractListModel):
             previous_items = self._items_by_thumbnail.get(previous)
             if previous_items is not None:
                 previous_items.discard(str(item_key))
+                if not previous_items:
+                    self._items_by_thumbnail.pop(previous, None)
         self._thumbnail_keys[str(item_key)] = thumbnail_key
         self._items_by_thumbnail.setdefault(thumbnail_key, set()).add(str(item_key))
         if self._thumbnail_cache is not None and self._thumbnail_cache.peek(thumbnail_key) is not None:
@@ -583,7 +606,14 @@ class MediaGridView(QListView):
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         super().showEvent(event)
+        self._last_visible_signature = None
         self.schedule_visible_items()
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange and hasattr(self, "_visible_timer"):
+            self.schedule_visible_items()
+        return handled
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)

@@ -94,7 +94,7 @@ class LibraryScan(QProgressDialog):
 
     def __init__(self, host, folder):
         super().__init__("Preparing…", "Stop", 0, 0, host)
-        self.setWindowTitle("Import folder" if folder is not None else "Refresh artwork")
+        self.setWindowTitle("Import folder" if folder is not None else "Rescan embedded art")
         self.setMinimumWidth(400)
         self.setMinimumDuration(0)
         self.setAutoClose(False)
