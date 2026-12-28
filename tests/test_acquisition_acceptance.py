@@ -108,6 +108,18 @@ def test_network_mode_permits_anonymous_extractor_hosts(acceptance_root, host):
     assert guard.blocked_network_attempts == 0
 
 
+def test_isolation_never_resets_unrelated_native_environment(acceptance_root, monkeypatch):
+    acceptance_root.mkdir()
+    monkeypatch.setenv("UNRELATED_NATIVE_TOOL", "original")
+    with pytest.raises(RuntimeError, match="controlled exit"):
+        with gate.isolated_runtime(acceptance_root, network=False):
+            os.environ["UNRELATED_NATIVE_TOOL"] = "retained"
+            os.environ["MUSIC_VAULT_SYNTHETIC_PROBE"] = "temporary"
+            raise RuntimeError("controlled exit")
+    assert os.environ["UNRELATED_NATIVE_TOOL"] == "retained"
+    assert "MUSIC_VAULT_SYNTHETIC_PROBE" not in os.environ
+
+
 def test_isolation_controls_paths_environment_and_restores_caller(acceptance_root, monkeypatch):
     from music_vault.core import paths
 

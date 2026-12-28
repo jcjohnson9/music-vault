@@ -34,6 +34,22 @@ def test_human_title_binding_is_stable_across_syncs_renames_and_root_changes(fol
     assert other_root.resolve(source(), "Home Trip") == other_root.root / "Home Trip"
 
 
+def test_remote_titles_cannot_impersonate_an_acquisition_stage(folders):
+    path = folders.resolve(source(), ".MV-stage-collection")
+    assert not path.name.casefold().startswith(".mv-stage-")
+    assert folders.get(source()) == path
+
+
+def test_long_astral_titles_keep_room_for_song_and_collision_suffix(folders):
+    title = "🌒" * 95
+    first = folders.resolve(source(), title)
+    second = folders.resolve(source("PLsyntheticB"), title)
+    assert first != second
+    for path in (first, second):
+        assert len(path.name.encode("utf-16-le")) // 2 <= 120
+        assert path.is_dir()
+
+
 def test_case_collision_and_existing_unrelated_folder_are_not_adopted(folders):
     folders.root.mkdir()
     unrelated = folders.root / "home trip"

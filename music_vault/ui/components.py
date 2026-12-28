@@ -75,6 +75,31 @@ class IconButton(QPushButton):
         )
 
 
+class VolumeButton(IconButton):
+    """The gain slider and the session's explicit mute are independent controls."""
+
+    def __init__(self, parent=None, *, party: bool = False) -> None:
+        super().__init__("volume", "Mute", size=18, parent=parent)
+        self._suffix = " (M)" if party else ""
+        self._state = None
+        self.setStyleSheet("""
+            QPushButton#IconButton {
+                min-width: 28px; max-width: 28px; min-height: 28px; max-height: 28px;
+                padding: 0; border-radius: 14px;
+            }
+        """)
+
+    def show_state(self, volume: int, muted: bool) -> None:
+        if self._state == (volume, muted):
+            return
+        self._state = (volume, muted)
+        self.set_icon_name("volume-muted" if muted else "volume-low" if volume < 45 else "volume")
+        action = "Unmute" if muted else "Mute"
+        self.setAccessibleName(action)
+        self.setAccessibleDescription(f"{'Muted, ' if muted else ''}volume {volume}%")
+        self.setToolTip(f"{action}{self._suffix} · {volume}%")
+
+
 class ElidedLabel(QLabel):
     """Single-line label that keeps its full accessible text while eliding."""
 

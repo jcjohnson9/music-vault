@@ -350,6 +350,29 @@ def test_auto_advances_authoritative_identity():
     assert flow.base_playback_context["current_track_id"] == 2
 
 
+def test_repeat_all_preview_and_transport_wrap_past_unavailable_tail():
+    from music_vault.core.queue_editor import preview_continuation
+
+    flow = FlowHarness(current=2)
+    flow.repeat_mode = "all"
+    flow.available.remove(3)
+    preview = preview_continuation(flow.base_track_ids(), 2, False, True, "all", True)
+    assert preview.track_ids == (3, 1, 2)
+    flow.on_media_status_changed(QMediaPlayer.EndOfMedia)
+    assert flow.started == [1]
+    flow.available.clear()
+    assert not flow.play_next_from_base_context()
+    assert flow.started == [1]
+
+
+def test_repeat_all_previous_wraps_past_unavailable_head():
+    flow = FlowHarness(current=2)
+    flow.repeat_mode = "all"
+    flow.available.remove(1)
+    flow.play_previous()
+    assert flow.started == [3]
+
+
 def test_auto_selects_the_new_visible_playing_row(qapp):
     flow = VisibleFlowHarness()
     flow.on_media_status_changed(QMediaPlayer.EndOfMedia)

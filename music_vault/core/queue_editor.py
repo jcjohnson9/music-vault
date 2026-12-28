@@ -145,6 +145,33 @@ class ContinuationPreview:
     queue_explanation: str
 
 
+def continuation_ids(
+    captured_ids: Sequence[int],
+    current_base_id: int | None,
+    repeat: str,
+    *,
+    shuffle: bool = False,
+    previous: bool = False,
+) -> tuple[int, ...]:
+    """One bounded traversal shared by the queue preview and the transport.
+
+    Explicit Next bypasses Repeat One. Shuffle returns a pool, not a prediction.
+    A queued occurrence never becomes the anchor of the captured context.
+    """
+    ids = tuple(captured_ids)
+    if shuffle:
+        return tuple(value for value in ids if value != current_base_id) or ids
+    try:
+        index = ids.index(current_base_id)
+    except ValueError:
+        if previous:
+            return ids[::-1] if repeat == "all" else ()
+        return ids
+    if previous:
+        return ids[:index][::-1] + (ids[index:][::-1] if repeat == "all" else ())
+    return ids[index + 1:] + (ids[:index + 1] if repeat == "all" else ())
+
+
 def preview_continuation(
     captured_ids: Sequence[int],
     current_base_id: int | None,
@@ -174,25 +201,16 @@ def preview_continuation(
     else:
         queue_explanation = "Nothing is playing. Use Next to start the first queued track."
 
-    wraps = False
+    candidates = continuation_ids(ids, current_base_id, repeat, shuffle=shuffle)
+    wraps = not shuffle and repeat == "all" and current_base_id in ids
     if not ids:
-        candidates: tuple[int, ...] = ()
         mode = "empty"
         explanation = "No captured playback context. Play a track to establish one."
     elif shuffle:
-        candidates = tuple(track_id for track_id in ids if track_id != current_base_id) or ids
         mode = "shuffle"
         explanation = "Shuffle chooses from this context. The next track is not chosen yet."
     else:
         mode = "sequential"
-        try:
-            index = ids.index(current_base_id)
-        except ValueError:
-            index = -1
-        candidates = ids[index + 1 :]
-        if repeat == "all" and index >= 0:
-            candidates += ids[: index + 1]
-            wraps = True
         if not candidates:
             explanation = "End of this playback context."
         elif repeat == "all":

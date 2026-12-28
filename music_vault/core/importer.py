@@ -423,6 +423,9 @@ def import_folder(
     count = 0
 
     for path in folder.rglob("*"):
+        # Never import an in-flight or interrupted acquisition transaction.
+        if any(part.casefold().startswith(".mv-stage-") for part in path.parent.parts):
+            continue
         if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS:
             if import_file(db, path, ffprobe_path=ffprobe_path):
                 count += 1

@@ -162,7 +162,6 @@ class RuntimeGuard:
 
 @contextmanager
 def isolated_runtime(root: Path, *, network: bool) -> Iterator[RuntimeGuard]:
-    previous_environment = dict(os.environ)
     previous_directory = Path.cwd()
     previous_bytecode = sys.dont_write_bytecode
     previous_temp = tempfile.tempdir
@@ -189,18 +188,22 @@ def isolated_runtime(root: Path, *, network: bool) -> Iterator[RuntimeGuard]:
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     # Do not inherit accepted API/provider values or a stale UI-review request.
-    for key in tuple(os.environ):
-        if key.startswith("MUSIC_VAULT_") or key in {
+    def managed(key: str) -> bool:
+        return key in values or key.startswith("MUSIC_VAULT_") or key in {
             "YOUTUBE_API_KEY", "DISCOGS_TOKEN", "NETRC", "YTDLP_CONFIG"
-        } or key.casefold() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}:
-            os.environ.pop(key, None)
-    os.environ.update(values)
-    sys.dont_write_bytecode = True
-    # Keep tempfile's trusted base fixed for the production public-media root
-    # validation. yt-dlp receives an explicit temp directory; Deno inherits it.
-    os.chdir(root)
-    sys.addaudithook(guard)
+        } or key.casefold() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+
+    # Clearing the entire environment is not a round trip on Windows. It
+    # can drop unrelated empty-valued entries used by native subprocesses.
+    previous_environment = {key: os.environ[key] for key in os.environ if managed(key)}
     try:
+        for key in previous_environment:
+            os.environ.pop(key, None)
+        os.environ.update(values)
+        sys.dont_write_bytecode = True
+        # Keep tempfile's trusted base fixed for public-media root validation.
+        os.chdir(root)
+        sys.addaudithook(guard)
         from music_vault.core import paths
 
         paths._resolved_project_root.cache_clear()
@@ -222,7 +225,9 @@ def isolated_runtime(root: Path, *, network: bool) -> Iterator[RuntimeGuard]:
             paths_module._resolved_project_root.cache_clear()
             paths_module.clear_configured_data_dir()
         os.chdir(previous_directory)
-        os.environ.clear()
+        for key in tuple(os.environ):
+            if managed(key) and key not in previous_environment:
+                os.environ.pop(key, None)
         os.environ.update(previous_environment)
         sys.dont_write_bytecode = previous_bytecode
         tempfile.tempdir = previous_temp

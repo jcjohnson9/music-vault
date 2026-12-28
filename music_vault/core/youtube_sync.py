@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import tempfile
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import parse_qs, urlparse
@@ -62,6 +63,91 @@ from .youtube_audio_options import (
 
 ProgressCallback = Callable[[str], None]
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_STAGING_PREFIX = ".mv-stage-"
+
+
+def _output_template(staging: Path, destination: Path) -> str:
+    """Reserve space for the source ID, partials and postprocessor suffixes."""
+    title_spec = "180s"
+    if os.name == "nt":
+        # The title is the only expendable filename field. yt-dlp's B format
+        # truncates at UTF-8 boundaries, conservatively bounding UTF-16 units
+        # as well, including non-BMP titles on legacy Windows configurations.
+        staged_units = len(str(staging).encode("utf-16-le")) // 2
+        destination_units = len(str(destination).encode("utf-16-le")) // 2
+        budget = min(180, 259 - staged_units - 40, 259 - destination_units - 20)
+        if budget < 1:
+            raise AudioQualityDownloadError("The download path is too long. Choose a shorter folder.")
+        title_spec = f"{budget}B"
+    parent = str(staging).replace("%", "%%").replace("$", "$$")
+    return str(Path(parent) / f"%(title).{title_spec} [%(id)s].%(ext)s")
+
+
+def _api_items(data: object) -> list:
+    """An absent/malformed collection is not an authoritative empty playlist."""
+    if not isinstance(data, Mapping) or "error" in data or not isinstance(data.get("items"), list):
+        raise ValueError("Invalid playlist response.")
+    items = data["items"]
+    if not all(isinstance(item, Mapping) for item in items):
+        raise ValueError("Invalid playlist item.")
+    return items
+
+
+def _opaque_id(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.%+/=-]{1,2048}", value):
+        raise ValueError("Invalid playlist occurrence ID or pagination token.")
+    return value
+
+
+def validate_playlist_snapshot(snapshot: PlaylistSnapshot, playlist_id: str) -> None:
+    """Require a complete, unambiguous set of occurrences before reconciliation."""
+    if (
+        not isinstance(snapshot, PlaylistSnapshot)
+        or snapshot.complete is not True
+        or snapshot.error is not None
+        or snapshot.playlist_id != playlist_id
+        or not isinstance(snapshot.items, tuple)
+    ):
+        raise ValueError("Invalid playlist snapshot.")
+    seen: set[str] = set()
+    positions: set[int] = set()
+    for item in snapshot.items:
+        if (
+            not isinstance(item, PlaylistSnapshotItem)
+            or _opaque_id(item.source_item_id) in seen
+            or type(item.source_position) is not int
+            or item.source_position < 0
+            or item.source_position in positions
+            or (item.video_id is not None and (
+                not isinstance(item.video_id, str) or not _VIDEO_ID_RE.fullmatch(item.video_id)
+            ))
+        ):
+            raise ValueError("Invalid playlist occurrence.")
+        seen.add(item.source_item_id)
+        positions.add(item.source_position)
+
+
+def _plain_entry(path: Path, *, directory: bool = False) -> bool:
+    """Reject symbolic links and Windows reparse aliases before traversal."""
+    try:
+        info = path.lstat()
+        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        return stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    except OSError:
+        return False
+
+
+def verified_download_identity(path: Path, root: Path, video_id: str) -> bool:
+    """Reject an unowned path before a probe, import, or thumbnail read."""
+    if not path.is_relative_to(root) or extract_source_video_id(path) != video_id:
+        return False
+    if any(part.casefold().startswith(_STAGING_PREFIX) for part in path.relative_to(root).parts[:-1]):
+        return False
+    try:
+        return _plain_entry(path) and path.resolve(strict=True) == path
+    except (OSError, RuntimeError):
+        return False
 
 
 def write_imported_archive(archive_file: Path, imported_video_ids: set[str]) -> None:
@@ -200,12 +286,19 @@ def scan_existing_downloads(
     probe_discovery_complete = False
     if not root.exists():
         return found
-    for path in root.rglob("*"):
-        if path.is_file() and path.suffix.lower() in AuthorizedYouTubePlaylistSyncer.AUDIO_SUFFIXES:
-            video_id = extract_source_video_id(path)
-            if not video_id:
+    for directory, children, filenames in os.walk(root):
+        folder = Path(directory)
+        # Prune abandoned stages and reparse directories before descent.
+        children[:] = [
+            child for child in children
+            if not child.casefold().startswith(_STAGING_PREFIX) and _plain_entry(folder / child, directory=True)
+        ]
+        for filename in filenames:
+            path = folder / filename
+            if path.suffix.lower() not in AuthorizedYouTubePlaylistSyncer.AUDIO_SUFFIXES:
                 continue
-            if video_id in excluded:
+            video_id = extract_source_video_id(path)
+            if not video_id or video_id in excluded or not verified_download_identity(path, root, video_id):
                 continue
             if not probe_discovery_complete:
                 try:
@@ -223,7 +316,7 @@ def scan_existing_downloads(
                 ffprobe_path=ffprobe_path,
             ):
                 continue
-            found.setdefault(video_id, path.resolve())
+            found.setdefault(video_id, path)
     return found
 
 
@@ -231,15 +324,6 @@ class AuthorizedYouTubePlaylistSyncer:
     """Synchronize an authorized public/unlisted playlist without browser cookies."""
 
     AUDIO_SUFFIXES = {".mp3", ".m4a", ".webm", ".opus", ".flac", ".wav", ".ogg", ".aac"}
-    _ATTEMPT_OUTPUT_SUFFIXES = AUDIO_SUFFIXES | {
-        ".mp4",
-        ".mkv",
-        ".mka",
-        ".jpg",
-        ".jpeg",
-        ".png",
-        ".webp",
-    }
     _ATTEMPT_MEDIA_SUFFIXES = AUDIO_SUFFIXES | {".mp4", ".mkv", ".mka"}
 
     def __init__(
@@ -376,23 +460,36 @@ class AuthorizedYouTubePlaylistSyncer:
         except Exception as exc:
             raise AcquisitionError(classify_acquisition_error(exc, AcquisitionStage.ENUMERATION)) from None
 
-    def _get_playlist_title(self, playlist_id: str, api_key: str) -> str:
+    def _get_playlist_identity(self, playlist_id: str, api_key: str) -> tuple[str, int | None]:
         data = self._api_json(
             "https://www.googleapis.com/youtube/v3/playlists",
-            {"part": "snippet", "id": playlist_id, "key": api_key},
+            {"part": "snippet,contentDetails", "id": playlist_id, "key": api_key},
         )
-        items = data.get("items") or []
-        if not items:
+        items = _api_items(data)
+        if len(items) != 1 or items[0].get("id") != playlist_id or "nextPageToken" in data:
             raise RuntimeError("The playlist is unavailable through the public/unlisted API workflow.")
-        return (items[0].get("snippet") or {}).get("title") or "YouTube Playlist"
+        snippet = items[0].get("snippet")
+        title = snippet.get("title") if isinstance(snippet, Mapping) else None
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("Invalid playlist title.")
+        details = items[0].get("contentDetails", {})
+        if not isinstance(details, Mapping):
+            raise ValueError("Invalid playlist details.")
+        count = details.get("itemCount")
+        if "itemCount" in details and (type(count) is not int or count < 0):
+            raise ValueError("Invalid playlist item count.")
+        return title, count
 
     def _extract_playlist_entries_via_api(self) -> tuple[str, str, list[dict]]:
         api_key = self._api_key()
         playlist_id = self._playlist_id()
         self._report("Reading playlist using the YouTube Data API (public/unlisted mode).")
-        playlist_title = self._get_playlist_title(playlist_id, api_key)
+        playlist_title, playlist_count = self._get_playlist_identity(playlist_id, api_key)
         entries: list[dict] = []
         page_token = None
+        seen_tokens: set[str] = set()
+        occurrence_ids: set[str] = set()
+        expected_total = None
 
         while True:
             params = {
@@ -406,25 +503,56 @@ class AuthorizedYouTubePlaylistSyncer:
             data = self._api_json(
                 "https://www.googleapis.com/youtube/v3/playlistItems", params
             )
-            for item in data.get("items", []):
-                source_item_id = str(item.get("id") or "").strip()
-                if not source_item_id:
-                    raise RuntimeError(
-                        "YouTube returned a playlist item without a stable occurrence ID."
-                    )
-                snippet = item.get("snippet") or {}
-                content = item.get("contentDetails") or {}
-                video_id = str(content.get("videoId") or "").strip()
-                title = str(snippet.get("title") or video_id or "Unavailable item")
-                raw_position = snippet.get("position")
-                try:
-                    position = int(raw_position)
-                    if position < 0:
-                        raise ValueError
-                except (TypeError, ValueError):
-                    position = len(entries)
+            items = _api_items(data)
+            page_info = data.get("pageInfo")
+            total = page_info.get("totalResults") if isinstance(page_info, Mapping) else None
+            if (
+                type(total) is not int or total < 0
+                or (expected_total is not None and total != expected_total)
+                or len(items) > params["maxResults"]
+                or len(entries) + len(items) > total
+                or (not items and total != 0)
+            ):
+                raise ValueError("Incomplete or inconsistent playlist page.")
+            page_size = page_info.get("resultsPerPage", params["maxResults"])
+            if type(page_size) is not int or not len(items) <= page_size <= params["maxResults"]:
+                raise ValueError("Inconsistent playlist page size.")
+            expected_total = total
+            for item in items:
+                source_item_id = _opaque_id(item.get("id"))
+                if source_item_id in occurrence_ids:
+                    raise ValueError("Repeated playlist occurrence ID.")
+                occurrence_ids.add(source_item_id)
+                snippet = item.get("snippet")
+                content = item.get("contentDetails", {})
+                if (
+                    not isinstance(snippet, Mapping)
+                    or snippet.get("playlistId") != playlist_id
+                    or not isinstance(content, Mapping)
+                    or not isinstance(item.get("status", {}), Mapping)
+                ):
+                    raise ValueError("Invalid playlist item identity.")
+                position = snippet.get("position")
+                if type(position) is not int or position < 0:
+                    raise ValueError("Invalid playlist position.")
+                video_id = content.get("videoId")
+                if video_id is not None and not isinstance(video_id, str):
+                    raise ValueError("Invalid playlist video identity.")
+                resource = snippet.get("resourceId", {})
+                if not isinstance(resource, Mapping) or resource.get("kind", "youtube#video") != "youtube#video":
+                    raise ValueError("Invalid playlist resource.")
+                resource_id = resource.get("videoId")
+                if resource_id is not None and not isinstance(resource_id, str):
+                    raise ValueError("Invalid playlist resource identity.")
+                if (_VIDEO_ID_RE.fullmatch(video_id or "")
+                        and _VIDEO_ID_RE.fullmatch(resource_id or "") and resource_id != video_id):
+                    raise ValueError("Conflicting playlist video identities.")
+                title = snippet.get("title")
+                if title is not None and not isinstance(title, str):
+                    raise ValueError("Invalid playlist item title.")
                 unavailable_reason = None
-                if not _VIDEO_ID_RE.fullmatch(video_id):
+                if not video_id or not _VIDEO_ID_RE.fullmatch(video_id):
+                    video_id = None
                     unavailable_reason = "Playlist item has no usable video ID."
                 elif title in {"Deleted video", "Private video"}:
                     unavailable_reason = (
@@ -435,13 +563,22 @@ class AuthorizedYouTubePlaylistSyncer:
                         "id": video_id or None,
                         "source_item_id": source_item_id,
                         "position": position,
-                        "title": title,
+                        "title": title or video_id or "Unavailable item",
                         "unavailable_reason": unavailable_reason,
                     }
                 )
-            page_token = data.get("nextPageToken")
-            if not page_token:
+            if "nextPageToken" not in data:
+                if len(entries) != expected_total:
+                    raise ValueError("Playlist enumeration ended early.")
+                # An empty list removes every managed origin. Require an
+                # independent zero from playlists.list, never absence of data.
+                if (not entries or playlist_count is not None) and playlist_count != len(entries):
+                    raise ValueError("Playlist size could not be confirmed.")
                 break
+            page_token = _opaque_id(data["nextPageToken"])
+            if page_token in seen_tokens or len(entries) >= expected_total:
+                raise ValueError("Invalid playlist pagination.")
+            seen_tokens.add(page_token)
 
         self._report(f"Playlist items visible to Music Vault: {len(entries)}")
         return playlist_id, playlist_title, entries
@@ -451,6 +588,58 @@ class AuthorizedYouTubePlaylistSyncer:
     ) -> SyncImportItem:
         destination = self._download_destination(playlist_title, playlist_id)
         destination.mkdir(parents=True, exist_ok=True)
+        if any(
+            path.suffix.casefold() in self._ATTEMPT_MEDIA_SUFFIXES
+            for path in self._attempt_path_baseline(destination, video_id)
+        ):
+            raise AudioQualityDownloadError(
+                "An existing same-source media file could not be safely reused; "
+                "Music Vault left it unchanged."
+            )
+        # The extractor and all its postprocessors write only to this attempt's
+        # private directory. Never infer ownership from a playlist folder diff.
+        try:
+            # A sibling of the playlist folders avoids stacking a staging
+            # component on an already long playlist title.
+            with tempfile.TemporaryDirectory(
+                dir=self.config.output_dir, prefix=_STAGING_PREFIX, ignore_cleanup_errors=True
+            ) as temporary:
+                staging = Path(temporary).resolve()
+                item = self._download_staged(video_id, staging, destination)
+                media = self._publish_staged_file(Path(item.path), staging, destination)
+                cover = None
+                if item.private_cover_path:
+                    try:
+                        cover = self._publish_staged_file(
+                            Path(item.private_cover_path), staging, destination
+                        )
+                    except (OSError, ValueError):
+                        # Artwork is optional. Never attach a colliding
+                        # thumbnail or fail already verified audio.
+                        pass
+                return replace(item, path=str(media), private_cover_path=str(cover) if cover else None)
+        except (OSError, ValueError):
+            raise AudioQualityDownloadError(
+                "Music Vault could not safely publish the verified download. "
+                "No existing file was replaced."
+            ) from None
+
+    @staticmethod
+    def _publish_staged_file(path: Path, staging: Path, destination: Path) -> Path:
+        """Publish a complete file on the same volume, atomically and without replacement."""
+        if (path.parent != staging or not _plain_entry(path) or path.resolve(strict=True) != path
+                or destination.resolve(strict=True) != destination):
+            raise ValueError("Invalid staged output.")
+        target = destination / path.name
+        if os.name == "nt":
+            # Windows rename refuses an existing destination; POSIX rename
+            # would replace it. On POSIX the staging link is cleaned on exit.
+            os.rename(path, target)
+        else:
+            os.link(path, target)
+        return target
+
+    def _download_staged(self, video_id: str, staging: Path, destination: Path) -> SyncImportItem:
         profile = normalize_download_quality_profile(
             self.config.download_quality_profile
         )
@@ -474,7 +663,7 @@ class AuthorizedYouTubePlaylistSyncer:
             "socket_timeout": 20,
             "continuedl": True,
             "overwrites": False,
-            "outtmpl": str(destination / "%(title).180s [%(id)s].%(ext)s"),
+            "outtmpl": _output_template(staging, destination),
             "logger": _SanitizedYDLLogger(self._report),
             "quiet": True,
             "no_warnings": False,
@@ -512,22 +701,7 @@ class AuthorizedYouTubePlaylistSyncer:
         if ffmpeg_location:
             common_opts["ffmpeg_location"] = ffmpeg_location
 
-        final_path: Path | None = None
-        tracker: DeterministicFinalPathTracker | None = None
-        preexisting_attempt_paths: frozenset[Path] | None = None
         try:
-            preexisting_attempt_paths = self._attempt_path_baseline(
-                destination,
-                video_id,
-            )
-            if any(
-                path.suffix.casefold() in self._ATTEMPT_MEDIA_SUFFIXES
-                for path in preexisting_attempt_paths
-            ):
-                raise AudioQualityDownloadError(
-                    "An existing same-source media file could not be safely reused; "
-                    "Music Vault left it unchanged."
-                )
             metadata_opts = {
                 **common_opts,
                 "skip_download": True,
@@ -538,7 +712,7 @@ class AuthorizedYouTubePlaylistSyncer:
                 metadata = ydl.extract_info(
                     f"https://www.youtube.com/watch?v={video_id}", download=False
                 )
-            if not isinstance(metadata, Mapping):
+            if not isinstance(metadata, Mapping) or metadata.get("id") != video_id:
                 raise AudioQualityDownloadError(
                     "The source did not provide usable audio format information.",
                     AcquisitionDiagnostic(AcquisitionStage.METADATA, AcquisitionReason.NO_AUDIO),
@@ -567,7 +741,7 @@ class AuthorizedYouTubePlaylistSyncer:
                 embed_thumbnail=profile == MP3_320_COMPATIBILITY_PROFILE and not self._anonymous_media_only,
                 retain_thumbnail=profile != MP3_320_COMPATIBILITY_PROFILE and not self._anonymous_media_only,
             )
-            tracker = DeterministicFinalPathTracker(destination, video_id)
+            tracker = DeterministicFinalPathTracker(staging, video_id)
             opts = {
                 **common_opts,
                 **plan_opts,
@@ -578,7 +752,7 @@ class AuthorizedYouTubePlaylistSyncer:
                 info = ydl.extract_info(
                     f"https://www.youtube.com/watch?v={video_id}", download=True
                 )
-            if not isinstance(info, Mapping):
+            if not isinstance(info, Mapping) or info.get("id") != video_id:
                 raise AudioQualityDownloadError(
                     "The item is unavailable through the supported public/unlisted workflow."
                 )
@@ -599,16 +773,10 @@ class AuthorizedYouTubePlaylistSyncer:
             )
             private_cover_path = self._private_cover_path(
                 tracker,
-                destination,
+                staging,
                 video_id,
             )
         except (SourceFormatSelectionError, AudioInspectionError) as exc:
-            self._discard_rejected_attempt(
-                tracker,
-                destination,
-                video_id,
-                preexisting_attempt_paths,
-            )
             diagnostic = (
                 AcquisitionDiagnostic(AcquisitionStage.METADATA, AcquisitionReason.NO_AUDIO)
                 if isinstance(exc, SourceFormatSelectionError)
@@ -616,20 +784,8 @@ class AuthorizedYouTubePlaylistSyncer:
             )
             raise AudioQualityDownloadError(diagnostic.message, diagnostic) from None
         except AudioQualityDownloadError:
-            self._discard_rejected_attempt(
-                tracker,
-                destination,
-                video_id,
-                preexisting_attempt_paths,
-            )
             raise
         except Exception as exc:
-            self._discard_rejected_attempt(
-                tracker,
-                destination,
-                video_id,
-                preexisting_attempt_paths,
-            )
             raise AcquisitionError(classify_acquisition_error(exc, stage)) from None
         quality_facts = {
             "acquisition_profile": plan.profile,
@@ -701,12 +857,11 @@ class AuthorizedYouTubePlaylistSyncer:
             # avoids calling any path-like object's validation methods again.
             media = Path(str(media_path)).expanduser().resolve()
             candidates = [
-                path.resolve()
+                path
                 for path in media.parent.iterdir()
                 if (
-                    path.is_file()
-                    and path.suffix.casefold() in {".jpg", ".jpeg", ".png", ".webp"}
-                    and extract_source_video_id(path) == video_id
+                    path.suffix.casefold() in {".jpg", ".jpeg", ".png", ".webp"}
+                    and verified_download_identity(path, media.parent, video_id)
                 )
             ]
         except (OSError, RuntimeError, ValueError):
@@ -719,12 +874,7 @@ class AuthorizedYouTubePlaylistSyncer:
         destination: Path,
         video_id: str,
     ) -> frozenset[Path]:
-        """Remember matching files solely to make later cleanup non-destructive.
-
-        This bounded directory read is not final-path discovery. Final output
-        resolution remains exclusively hook/result based. If a path existed
-        before yt-dlp ran, Music Vault will never remove it during rejection.
-        """
+        """Reject existing same-source media before starting an acquisition."""
 
         try:
             return frozenset(
@@ -736,45 +886,6 @@ class AuthorizedYouTubePlaylistSyncer:
             raise AudioQualityDownloadError(
                 "Music Vault could not establish a safe download cleanup boundary."
             ) from exc
-
-    @classmethod
-    def _discard_rejected_attempt(
-        cls,
-        tracker: DeterministicFinalPathTracker | None,
-        destination: Path,
-        video_id: str,
-        preexisting_paths: frozenset[Path] | None,
-    ) -> None:
-        """Remove only new, hook-reported media from this rejected attempt."""
-
-        if preexisting_paths is None:
-            return
-        root = destination.resolve()
-        candidates = set(tracker.evidence_paths if tracker is not None else ())
-        try:
-            candidates.update(
-                path.resolve()
-                for path in destination.iterdir()
-                if path.is_file() and extract_source_video_id(path) == video_id
-            )
-        except OSError:
-            pass
-        for path in candidates:
-            try:
-                resolved = path.resolve()
-                if (
-                    resolved in preexisting_paths
-                    or not resolved.is_file()
-                    or resolved.parent != root
-                    or extract_source_video_id(resolved) != video_id
-                    or resolved.suffix.casefold() not in cls._ATTEMPT_OUTPUT_SUFFIXES
-                ):
-                    continue
-                resolved.unlink()
-            except OSError:
-                # The item remains failed and unarchived. Never broaden cleanup
-                # beyond the exact contained path reported for this attempt.
-                continue
 
     def _hook(self, status: dict) -> None:
         state = status.get("status")
@@ -833,10 +944,13 @@ class AuthorizedYouTubePlaylistSyncer:
             self._resolve_ffmpeg_once()
             stage = AcquisitionStage.ENUMERATION
             playlist_id = self._playlist_id()
-            playlist_id, playlist_title, entries = self._extract_playlist_entries_via_api()
+            returned_id, playlist_title, entries = self._extract_playlist_entries_via_api()
+            if returned_id != playlist_id:
+                raise ValueError("The provider returned a different playlist identity.")
+            snapshot = self._snapshot_from_entries(playlist_id, playlist_title, entries)
+            validate_playlist_snapshot(snapshot, playlist_id)
             if self.config.source_destination_resolver is not None:
                 self._download_destination(playlist_title, playlist_id)
-            snapshot = self._snapshot_from_entries(playlist_id, playlist_title, entries)
         except Exception as exc:
             diagnostic = classify_acquisition_error(exc, stage)
             failed_snapshot = PlaylistSnapshot.failed(diagnostic.message, playlist_id=playlist_id)
@@ -888,6 +1002,7 @@ class AuthorizedYouTubePlaylistSyncer:
             video_id = item.video_id
             title = item.title
             if item.availability_reason:
+                reused = video_id in result.successful_video_ids
                 result.add_failure(
                     SyncFailure(
                         video_id,
@@ -897,6 +1012,10 @@ class AuthorizedYouTubePlaylistSyncer:
                         item.source_item_id,
                     )
                 )
+                if reused:
+                    # A redacted duplicate is an occurrence issue, not a
+                    # failed acquisition of the available copy.
+                    result.successful_video_ids.add(video_id)
                 continue
             if not video_id:
                 result.add_failure(

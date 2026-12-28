@@ -16,10 +16,11 @@ The desktop reassessment puts reliable sync, recoverable file locations and
 playback controls first, followed by launch responsiveness, cover accuracy,
 the listening workspace, Party Mode, local discovery and integrated release
 checks. Preserve the original audio stream, playlist origins and manual edits
-throughout. A synced phone companion follows the desktop milestone. The mobile
-design must support offline listening without requiring an account, preserve
-stable track identity across devices, and never infer deletion of desktop
-files from a change on the phone.
+throughout. The requested companion is **Android**, with **selected playlists
+over home Wi-Fi** and offline playback after the PC disconnects. The desktop
+is the source of truth. Preserve originals, artwork and stable track identity;
+never infer deletion of desktop files from a change on the phone. Pairing
+is explicit and local. No cloud account or Internet-facing listener is required.
 
 Keep the existing search and navigation, editable queue, Windows media controls,
 favorites and history as the foundation. Review the actual moving Party Mode
@@ -367,7 +368,8 @@ and incremental reconciliation.
 
 **Non-goals:** No Android application in this batch and no cloud account system.
 
-**Status:** Next on the v1.1.0 development roadmap.
+**Status:** Planned companion contract after desktop work. The first use case
+is selected playlists, not whole-library replication.
 
 ## Batch 13 — Independent Android Music Vault Foundation
 
@@ -380,7 +382,8 @@ and an independently maintainable synchronization boundary.
 **Non-goals:** No embedding of PySide6 code and no requirement that the desktop
 application be running for ordinary mobile playback.
 
-**Status:** Planned post-V1.
+**Status:** Requested alongside the desktop reassessment. Start with an
+explicit local transfer, offline browsing and playback independent of the PC.
 
 ## Batch 14 — Personal Radio Data Model and Program Timeline
 

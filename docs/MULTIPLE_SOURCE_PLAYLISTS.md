@@ -130,6 +130,19 @@ If enumeration fails or pagination is incomplete, the last known-good source
 snapshot and linked playlist order remain untouched. The failed run is recorded
 truthfully instead of inferring removals.
 
+The API reader checks playlist identity, occurrence IDs, positions, page
+tokens and totals. An empty snapshot also requires an explicit zero from
+the playlist details. If the playlist changes during enumeration and those
+counts disagree, retry after it settles. A conflict with one saved folder
+does not prevent the next source from running.
+
+Each acquisition uses a separate temporary directory in the download root.
+Only inspected results can be promoted to a playlist folder. Promotion never
+replaces a file; interrupted staging directories are not library imports.
+**Files** shows the current source's linked tracks, not just new transfers or
+the contents of its assigned folder. **Failures** shows unresolved issues,
+while the completion message describes only the run that just ended.
+
 Unavailable/deleted/private items may lack a usable video ID. Their occurrence
 and sanitized source-item error remain source-specific. A failure or later
 success for one source does not clear another source's independent failure for

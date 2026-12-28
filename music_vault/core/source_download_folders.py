@@ -14,6 +14,24 @@ def _fold(value: str) -> str:
     return unicodedata.normalize("NFC", value).casefold()
 
 
+def _folder_leaf(root: Path, base: str, suffix: str = "") -> str:
+    """Leave room for a file, its provider ID and extension on Windows."""
+    if _fold(base).startswith(".mv-stage-"):
+        base = "Playlist " + base
+    budget = 120
+    if os.name == "nt":
+        budget = min(budget, 259 - len(str(root).encode("utf-16-le")) // 2 - 41)
+    available = budget - len(suffix)
+    if available < 1:
+        raise ValueError("The download path is too long. Choose a shorter root folder.")
+    # The cutoff must not split a surrogate pair or produce a reserved name.
+    prefix = base.encode("utf-16-le")[:2 * available].decode("utf-16-le", "ignore").rstrip(" .")
+    leaf = (prefix or "_") + suffix
+    if safe_playlist_component(leaf, "folder") != leaf:
+        leaf = "_" + leaf[1:]
+    return leaf
+
+
 def _reject_reparse(path: Path) -> None:
     for component in (path, *path.parents):
         try:
@@ -121,7 +139,7 @@ class SourceDownloadFolders:
             occupied.update(_fold(child.name) for child in self.root.iterdir())
             for index in range(100):
                 suffix = "" if index == 0 else f" [{digest}{'-' + str(index) if index > 1 else ''}]"
-                leaf = base + suffix
+                leaf = _folder_leaf(self.root, base, suffix)
                 if _fold(leaf) in occupied:
                     continue
                 destination = self._path(leaf)

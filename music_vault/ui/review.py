@@ -2995,7 +2995,7 @@ def validate_batch10_multi_source_behaviors(
                     continue
                 destination = Path(self.config.source_destination_dir)
                 destination.mkdir(parents=True, exist_ok=True)
-                media = destination / f"{item.video_id}.synthetic-audio"
+                media = destination / f"Track [{item.video_id}].synthetic-audio"
                 media.write_bytes(b"synthetic-batch10-source-track\n")
                 result.new_item_count += 1
                 result.downloaded_count += 1
