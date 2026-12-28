@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <title>Music Vault — Sound Lock</title>
+  <desc>Five jade beats around a keyhole on a rounded night-green tile.</desc>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0.7" y2="1">
+      <stop stop-color="#102a24"/>
+      <stop offset="0.56" stop-color="#041712"/>
+      <stop offset="1" stop-color="#020e0d"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0.4" y2="1">
+      <stop stop-color="#375248"/>
+      <stop offset="1" stop-color="#0a211b"/>
+    </linearGradient>
+    <linearGradient id="signal" gradientUnits="userSpaceOnUse" x1="90" y1="31" x2="165" y2="220">
+      <stop stop-color="#11dc8b"/>
+      <stop offset="0.54" stop-color="#42edaa"/>
+      <stop offset="1" stop-color="#96ffda"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="58" fill="url(#tile)" stroke="url(#rim)" stroke-width="2"/>
+  <g id="sound-lock" fill="url(#signal)">
+    <rect x="25" y="101" width="25" height="58" rx="12.5"/>
+    <rect x="59" y="75" width="29" height="110" rx="14.5"/>
+    <path fill-rule="evenodd" d="M98 69a30 30 0 0 1 60 0v118a30 30 0 0 1-60 0Z
+      M121.4 130.85a15.5 15.5 0 1 1 13.2 0l7.55 26.5a2 2 0 0 1-1.92 2.55h-24.46a2 2 0 0 1-1.92-2.55Z"/>
+    <rect x="168" y="75" width="29" height="110" rx="14.5"/>
+    <rect x="206" y="101" width="25" height="58" rx="12.5"/>
+  </g>
+</svg>

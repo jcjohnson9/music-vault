@@ -245,7 +245,16 @@ class ListeningLibraryController(QObject):
         # refresh their collection, preserving selected canonical IDs.
         self.refresh_like()
 
+    def refresh_favorites(self):
+        try:
+            ids = self.store.favorite_ids()
+        except Exception:
+            self.host.statusBar().showMessage("Could not load liked tracks.", 3000)
+            return
+        self.host.library_table.track_model.set_favorites(ids)
+
     def favorites_changed(self):
+        self.refresh_favorites()
         if self._refresh_pending:
             return
         self._refresh_pending = True

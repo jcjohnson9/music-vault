@@ -8,7 +8,6 @@ import os
 import time
 from functools import partial
 from contextlib import nullcontext
-from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -22,7 +21,6 @@ from PySide6.QtCore import (
     QObject,
 )
 from PySide6.QtGui import (
-    QColor,
     QPixmap,
     QDesktopServices,
     QIcon,
@@ -56,14 +54,11 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QFrame,
-    QGroupBox,
     QCheckBox,
     QComboBox,
     QTextEdit,
     QStackedWidget,
     QSlider,
-    QProgressBar,
-    QHeaderView,
     QScrollArea,
     QGridLayout,
     QMenu,
@@ -71,7 +66,6 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
     QSpinBox,
-    QSplitter,
 )
 
 from music_vault.version import DISPLAY_VERSION, RELEASE_CHANNEL
@@ -200,6 +194,7 @@ from music_vault.ui.status_publisher import StatusPublisher
 from music_vault.ui.icons import render_icon_pixmap, ui_icon
 from music_vault.ui.media_grid import (
     MediaFilterProxyModel,
+    MediaCardDelegate,
     MediaGridModel,
     MediaGridState,
     MediaGridView,
@@ -242,6 +237,8 @@ from music_vault.ui.sync_center import (
 from music_vault.ui.theme import COLORS, application_stylesheet, apply_dark_title_bar, repolish
 from music_vault.ui.artwork_display import sleeve_pixmap
 from music_vault.ui.thumbnail_cache import SleeveBinding, ThumbnailCache
+from music_vault.ui.listening_room import ContextLink, DestinationButton, Notice, RoomSurface, TrackHeading
+from music_vault.ui.room_style import room_stylesheet
 
 
 NOW_PLAYING_ROLE = int(Qt.UserRole) + 1
@@ -422,8 +419,11 @@ class MusicVaultWindow(QMainWindow):
         app_icon_path = icon_path()
         if app_icon_path.exists():
             self.setWindowIcon(QIcon(str(app_icon_path)))
-        self.resize(1380, 860)
-        self.setMinimumSize(1100, 720)
+        # Scale stays native even on smaller high-DPI displays.
+        available = self.screen().availableGeometry()
+        self.setMinimumSize(min(1100, max(940, available.width() - 24)),
+                            min(720, max(578, available.height() - 50)))
+        self.resize(min(1380, available.width() - 24), min(860, available.height() - 50))
 
         self.config = self.load_config()
         self.discogs_token_store = DiscogsTokenStore(discogs_token_path())
@@ -1068,10 +1068,12 @@ class MusicVaultWindow(QMainWindow):
     def build_ui(self) -> None:
         root = QWidget()
         root.setObjectName("AppRoot")
-        root_layout = QHBoxLayout(root)
-        root_layout.setContentsMargins(12, 12, 12, 12)
-        root_layout.setSpacing(12)
-
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+        body = self._body = QHBoxLayout()
+        body.setSpacing(0)
+        self.room = RoomSurface()
         self.sidebar = self.build_sidebar()
         self.pages = QStackedWidget()
 
@@ -1085,34 +1087,27 @@ class MusicVaultWindow(QMainWindow):
         self.pages.addWidget(self.settings_page)
         self.pages.currentChanged.connect(self._ensure_page)
         self.pages.currentChanged.connect(self.update_sidebar_navigation_state)
+        self.pages.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.room_layout = QVBoxLayout(self.room)
+        self.room_layout.setSpacing(0)
+        self.room_layout.addWidget(self.listening.navigation_bar())
+        self.room_layout.addWidget(self.pages, 1)
+        self.pages.currentChanged.connect(self.listening.update_toolbar)
+        body.addWidget(self.sidebar)
+        body.addWidget(self.room, 1)
+        body.addWidget(self.listening.queue_panel())
+        self._floating_queue = False
+        root_layout.addLayout(body, 1)
 
-        main_shell = QFrame()
-        main_shell.setObjectName("MainShell")
-        main_layout = QVBoxLayout(main_shell)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(12)
-
-        main_layout.addWidget(self.listening.navigation_bar())
-        self.listening_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.listening_splitter.setChildrenCollapsible(False)
-        self.listening_splitter.addWidget(self.pages)
-        self.listening_splitter.addWidget(self.listening.queue_panel())
-        self.listening_splitter.setStretchFactor(0, 1)
-        self.listening_splitter.setStretchFactor(1, 0)
-        main_layout.addWidget(self.listening_splitter, 1)
         self.player_bar = self.build_player_bar()
-        main_layout.addWidget(self.player_bar)
-
-        root_layout.addWidget(self.sidebar)
-        root_layout.addWidget(main_shell, 1)
-
+        root_layout.addWidget(self.player_bar)
         self.setCentralWidget(root)
         self.statusBar().setSizeGripEnabled(False)
-        self.statusBar().setFixedHeight(24)
+        self.statusBar().hide()
+        self._notice = Notice(self)
+        self._size_workspace()
         self.apply_styles()
         self.update_sidebar_navigation_state()
-
-
 
     def _ensure_page(self, index: int) -> None:
         if index not in (1, 2):
@@ -1130,14 +1125,12 @@ class MusicVaultWindow(QMainWindow):
     def build_sidebar(self) -> QWidget:
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(232)
-
         layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(16, 18, 16, 16)
-        layout.setSpacing(8)
+        layout.setContentsMargins(11, 11, 11, 12)
+        layout.setSpacing(2)
 
         brand_row = QHBoxLayout()
-        brand_row.setSpacing(10)
+        brand_row.setSpacing(6)
         logo = QLabel()
         logo.setObjectName("LogoBadge")
         logo.setFixedSize(56, 56)
@@ -1148,16 +1141,10 @@ class MusicVaultWindow(QMainWindow):
             mark = render_icon_pixmap("music-note", 36, COLORS["accent"])
         logo.setPixmap(mark)
 
-        brand_col = QVBoxLayout()
         brand = QLabel("Music Vault")
         brand.setObjectName("Brand")
-        subtitle = QLabel("Personal player")
-        subtitle.setObjectName("MutedLabel")
-        brand_col.addWidget(brand)
-        brand_col.addWidget(subtitle)
-
         brand_row.addWidget(logo)
-        brand_row.addLayout(brand_col, 1)
+        brand_row.addWidget(brand, 1)
 
         self.library_btn = self.sidebar_button("Tracks", 0, "library")
         self.sync_btn_nav = self.sidebar_button("Sync Center", 1, "sync")
@@ -1175,6 +1162,15 @@ class MusicVaultWindow(QMainWindow):
 
         section = QLabel("PLAYLISTS")
         section.setObjectName("SectionLabel")
+        self.create_playlist_btn = self.make_action_button(
+            "", "add", self.create_playlist, object_name="NewPlaylist", tooltip="New playlist",
+        )
+        self.create_playlist_btn.setAccessibleName("New playlist")
+        self.create_playlist_btn.setFixedSize(30, 30)
+        playlists_heading = QHBoxLayout()
+        playlists_heading.setContentsMargins(11, 0, 4, 0)
+        playlists_heading.addWidget(section, 1)
+        playlists_heading.addWidget(self.create_playlist_btn)
 
         self.playlists = QListWidget()
         self.playlists.setObjectName("PlaylistList")
@@ -1182,41 +1178,45 @@ class MusicVaultWindow(QMainWindow):
         self.playlists.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.playlists.setAccessibleName("Playlists")
         self.playlists.itemClicked.connect(self.on_playlist_clicked)
+        self.playlists.setMinimumHeight(40)
+        self.playlists.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        for key in (Qt.Key_Return, Qt.Key_Enter):
+            shortcut = QShortcut(QKeySequence(key), self.playlists)
+            shortcut.setContext(Qt.WidgetShortcut)
+            shortcut.activated.connect(self._open_selected_playlist)
 
         layout.addLayout(brand_row)
-        layout.addSpacing(18)
+        layout.addSpacing(13)
         layout.addWidget(self.library_btn)
         self.library_view_buttons = {"library": self.library_btn}
         for kind, label, icon in (
             ("albums", "Albums", "albums"), ("artists", "Artists", "artists"),
+            ("recent", "Recently Added", "recently-added"),
             ("liked", "Liked Tracks", "heart"),
             ("recently_played", "Recently Played", "history"),
             ("rediscover", "Rediscover", "rediscover"),
         ):
-            button = self.make_action_button(label, icon, lambda checked=False, k=kind, title=label: self.listening.navigate(Route(k, label=title)), object_name="SidebarButton")
-            button.setCheckable(True)
+            button = DestinationButton(label, icon)
+            button.clicked.connect(
+                lambda checked=False, k=kind, title=label: self.listening.navigate(Route(k, label=title))
+            )
             self.sidebar_button_group.addButton(button)
             self.library_view_buttons[kind] = button
             layout.addWidget(button)
         layout.addSpacing(10)
         layout.addWidget(divider)
-        layout.addSpacing(10)
-        layout.addWidget(section)
+        layout.addSpacing(7)
+        layout.addLayout(playlists_heading)
         layout.addWidget(self.playlists, 1)
         layout.addWidget(self.sync_btn_nav)
         layout.addWidget(self.settings_btn)
+        for button in self.sidebar_button_group.buttons():
+            button.setFixedHeight(39)
 
         return sidebar
 
     def sidebar_button(self, text: str, page_index: int, icon_name: str) -> QPushButton:
-        btn = QPushButton(text)
-        btn.setObjectName("SidebarButton")
-        btn.setCursor(Qt.PointingHandCursor)
-        btn.setCheckable(True)
-        btn.setIcon(ui_icon(icon_name, 20))
-        btn.setIconSize(QSize(20, 20))
-        btn.setToolTip(text)
-        btn.setAccessibleName(text)
+        btn = DestinationButton(text, icon_name)
         kind = ("library", "sync", "settings")[page_index]
         btn.clicked.connect(lambda: self.listening.navigate(Route(kind, label=("Library", "Sync Center", "Settings")[page_index])))
         return btn
@@ -1228,7 +1228,10 @@ class MusicVaultWindow(QMainWindow):
         group = self.sidebar_button_group
         group.setExclusive(False)
         for kind, button in {**self.library_view_buttons, "sync": self.sync_btn_nav, "settings": self.settings_btn}.items():
-            active = (current == 1 and kind == "sync") or (current == 2 and kind == "settings") or (current == 0 and kind == self.current_view_kind)
+            parent = {"album_tracks": "albums", "artist_tracks": "artists"}.get(
+                self.current_view_kind, self.current_view_kind
+            )
+            active = (current == 1 and kind == "sync") or (current == 2 and kind == "settings") or (current == 0 and kind == parent)
             button.setChecked(active)
             repolish(button)
         group.setExclusive(True)
@@ -1278,50 +1281,27 @@ class MusicVaultWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(14)
-
-        hero = QFrame()
-        hero.setObjectName("HeroHeader")
-        hero_layout = QVBoxLayout(hero)
-        hero_layout.setContentsMargins(20, 16, 20, 16)
-        hero_layout.setSpacing(10)
-
-        title_row = QHBoxLayout()
-        title_col = QVBoxLayout()
-        title_col.setSpacing(4)
-        page_heading = QHBoxLayout()
-        page_heading.setSpacing(8)
-        self.page_title = QLabel("Library")
-        self.page_title.setObjectName("PageTitle")
-        self.playlist_managed_badge = QLabel("Managed Source")
+        layout.setSpacing(0)
+        self.playlist_managed_badge = QLabel("Managed")
         self.playlist_managed_badge.setObjectName("ManagedSourceBadge")
         self.playlist_managed_badge.setToolTip(
             "This local playlist is ordered by a saved synchronization source."
         )
         self.playlist_managed_badge.setAccessibleName("Managed source playlist")
         self.playlist_managed_badge.hide()
-        self.page_subtitle = QLabel("Your local music collection, synced and ready.")
-        self.page_subtitle.setObjectName("MutedLabel")
-        self.page_subtitle.setWordWrap(True)
-        page_heading.addWidget(self.page_title)
-        page_heading.addWidget(self.playlist_managed_badge)
-        page_heading.addStretch(1)
-        title_col.addLayout(page_heading)
-        title_col.addWidget(self.page_subtitle)
-        title_row.addLayout(title_col, 1)
-
-        action_row = QHBoxLayout()
-        action_row.setSpacing(8)
+        self.page_subtitle = QLabel(page)
+        self.page_subtitle.setTextFormat(Qt.PlainText)
+        self.page_subtitle.hide()
+        hero = self.heading = TrackHeading(self)
+        self.page_title = hero.title
+        self.track_count_label = hero.count
+        action_row = hero.controls
         self.import_btn = self.make_action_button(
-            "Import Folder",
-            "import",
-            self.import_music_folder,
-            object_name="PrimaryButton",
+            "Import", "import", self.import_music_folder,
+            object_name="ImportFolder",
             tooltip="Import a folder of local music",
         )
-        self.create_playlist_btn = self.make_action_button(
-            "New Playlist", "add", self.create_playlist
-        )
+        self.import_btn.setAccessibleName("Import a folder")
         self.add_playlist_btn = self.make_action_button(
             "Add to Playlist", "playlists", self.add_selected_to_playlist
         )
@@ -1358,22 +1338,22 @@ class MusicVaultWindow(QMainWindow):
 
         self.context_play_btn = self.make_action_button("Play", "play", self.play_current_view, object_name="PrimaryButton")
         self.context_shuffle_btn = self.make_action_button("Shuffle", "shuffle", self.shuffle_current_view)
+        self.queue_next_btn.setObjectName("QueueTrack")
+        self.context_play_btn.setFixedSize(91, 36)
+        self.context_shuffle_btn.setFixedHeight(34)
+        self.library_overflow.setFixedSize(34, 34)
         action_row.addWidget(self.context_play_btn)
         action_row.addWidget(self.context_shuffle_btn)
         action_row.addWidget(self.queue_next_btn)
         action_row.addWidget(self.library_overflow)
-        action_row.addStretch(1)
-        # Keep administration available without making it the listening header.
-        for button in (self.import_btn, self.create_playlist_btn, self.add_playlist_btn):
-            button.setParent(page)
-            button.hide()
+        self.add_playlist_btn.setParent(page)
+        self.add_playlist_btn.hide()
         self.library_overflow.add_action("Import Folder", "import", self.import_music_folder)
         self.library_overflow.add_action("New Playlist", "add", self.create_playlist)
         self.library_overflow.add_action("Add to Playlist", "playlists", self.add_selected_to_playlist)
         self.library_overflow.add_action("Recently Added", "recently-added", lambda: self.listening.navigate(Route("recent", label="Recently Added")))
         self.library_overflow.add_action("Downloaded", "downloaded", lambda: self.listening.navigate(Route("downloaded", label="Downloaded")))
         self.library_overflow.add_action("Unavailable favorites", "heart", self.listening_library.open_unavailable_favorites)
-        self.listening_library.collection_controls(action_row)
 
         self.search_box = SearchField(
             placeholder="Search songs, artists, albums...",
@@ -1383,10 +1363,6 @@ class MusicVaultWindow(QMainWindow):
         self.search_box.setObjectName("SearchBox")
         self.search_box.setAccessibleName("Search the current music view")
 
-        hero_layout.addLayout(title_row)
-        hero_layout.addLayout(action_row)
-        hero_layout.addWidget(self.search_box)
-
         self.track_count_card = self.stat_card("Tracks", "0")
         self.download_folder_card = self.stat_card("Downloads", "Ready")
         self.api_status_card = self.stat_card("API", "Checking...")
@@ -1395,18 +1371,11 @@ class MusicVaultWindow(QMainWindow):
             card.hide()
 
         table_card = QFrame()
-        table_card.setObjectName("Card")
+        table_card.setObjectName("RoomTracks")
         table_layout = QVBoxLayout(table_card)
-        table_layout.setContentsMargins(18, 18, 18, 18)
-        table_layout.setSpacing(12)
+        table_layout.setContentsMargins(0, 0, 0, 0)
+        table_layout.setSpacing(0)
 
-        table_header = QHBoxLayout()
-        table_title = QLabel("Songs")
-        self.track_count_label = table_title
-        table_title.setObjectName("CardTitle")
-        table_hint = QLabel("Double-click a track to play")
-        table_hint.setObjectName("MutedLabel")
-        table_header.addWidget(table_title)
         self.artist_section_selector = QComboBox()
         self.artist_section_selector.setObjectName("ArtistSectionSelector")
         self.artist_section_selector.setAccessibleName("Artist track section")
@@ -1415,9 +1384,7 @@ class MusicVaultWindow(QMainWindow):
             self.on_artist_section_changed
         )
         self.artist_section_selector.hide()
-        table_header.addWidget(self.artist_section_selector)
-        table_header.addStretch(1)
-        table_header.addWidget(table_hint)
+        hero.aux.layout().insertWidget(0, self.artist_section_selector)
 
         self.library_table = TrackTableView(thumbnail_cache=self.thumbnail_cache)
         self.library_table.setObjectName("LibraryTable")
@@ -1425,63 +1392,51 @@ class MusicVaultWindow(QMainWindow):
         self.library_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.library_table.customContextMenuRequested.connect(self.open_song_context_menu)
         self.library_table.selected_tracks_changed.connect(self.update_metadata_action_state)
-        self.library_table.verticalHeader().setVisible(False)
-        self.library_table.setAlternatingRowColors(False)
-        self.library_table.setShowGrid(False)
-        self.library_table.setWordWrap(False)
-        self.library_table.setTextElideMode(Qt.ElideRight)
-        self.library_table.setFocusPolicy(Qt.StrongFocus)
-        self.library_table.setAccessibleName("Music library tracks")
-        self.library_table.horizontalHeader().setStretchLastSection(False)
-        self.library_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.library_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.library_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.library_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Fixed)
-        self.library_table.horizontalHeader().resizeSection(3, 68)
+        self.library_table.row_action.connect(self.listening.row_action)
 
         self.library_empty_state = EmptyState(
             "library",
             "Your library is ready for music",
             "Import a folder to begin building your local collection.",
-            parent=table_card,
+            action_text="Import folder", parent=table_card,
         )
         self.search_empty_state = EmptyState(
             "search",
             "No matching tracks",
             "Try a shorter title, artist, or album search.",
-            parent=table_card,
+            action_text="Clear filter", parent=table_card,
         )
+        self.library_empty_state.action_button.clicked.connect(self._empty_track_action)
+        self.search_empty_state.action_button.clicked.connect(self.search_box.clear)
         self.library_body_stack = QStackedWidget()
         self.library_body_stack.setObjectName("LibraryBodyStack")
         self.library_body_stack.addWidget(self.library_table)
         self.library_body_stack.addWidget(self.library_empty_state)
         self.library_body_stack.addWidget(self.search_empty_state)
 
-        table_layout.addLayout(table_header)
         table_layout.addWidget(self.library_body_stack, 1)
 
         browser_page = QFrame()
-        browser_page.setObjectName("Card")
+        browser_page.setObjectName("RoomBrowser")
         browser_layout = QVBoxLayout(browser_page)
-        browser_layout.setContentsMargins(18, 18, 18, 18)
-        browser_layout.setSpacing(12)
-
-        browser_header = QHBoxLayout()
-        self.browser_title = QLabel("Browse")
-        self.browser_title.setObjectName("CardTitle")
-        self.browser_hint = QLabel("Click a card to open it")
-        self.browser_hint.setObjectName("MutedLabel")
-        browser_header.addWidget(self.browser_title)
-        browser_header.addStretch(1)
-        browser_header.addWidget(self.browser_hint)
-
+        browser_layout.setContentsMargins(0, 0, 0, 0)
+        browser_layout.setSpacing(0)
         self.browser_action_btn = self.make_action_button(
             "Enable Artist Photos",
             "artists",
             self.confirm_enable_artist_photos,
         )
-        self.browser_action_btn.setVisible(False)
-        browser_header.insertWidget(2, self.browser_action_btn)
+        self.browser_action_btn.setFixedHeight(34)
+        self.browser_action_btn.hide()
+        hero.controls.insertWidget(0, self.browser_action_btn)
+        self.uncatalogued_btn = self.make_action_button(
+            "Uncatalogued", "albums", self._open_uncatalogued,
+        )
+        self.retry_browser_btn = self.make_action_button("Try again", "refresh", self.refresh_current_view)
+        for button in (self.uncatalogued_btn, self.retry_browser_btn):
+            button.setFixedHeight(34)
+            button.hide()
+            hero.controls.insertWidget(0, button)
 
         self.album_browser_model = MediaGridModel(parent=browser_page)
         self.artist_browser_model = MediaGridModel(parent=browser_page)
@@ -1497,7 +1452,6 @@ class MusicVaultWindow(QMainWindow):
         self.browser_view.item_context_requested.connect(self.show_browser_context_menu)
         self.browser_view.visible_items_changed.connect(self.load_visible_browser_images)
 
-        browser_layout.addLayout(browser_header)
         browser_layout.addWidget(self.browser_view, 1)
 
         self.library_content_stack = QStackedWidget()
@@ -1646,14 +1600,13 @@ class MusicVaultWindow(QMainWindow):
         self.sync_scroll = QScrollArea()
         self.sync_scroll.setObjectName("SyncScroll")
         self.sync_scroll.setWidgetResizable(True)
-        self.sync_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.sync_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.sync_scroll.setWidget(self.sync_center)
         page_layout.addWidget(self.sync_scroll)
 
+        self.sync_center.start_allowed = self._provider_work_allowed()
         self.sync_center_controller.refresh(preserve_detail=False)
-        if not self._provider_work_allowed():
-            self.sync_center.sync_all_button.setEnabled(False)
-            self.sync_center.sync_selected_button.setEnabled(False)
+        self._refresh_health_display()
 
         return page
 
@@ -1783,32 +1736,26 @@ class MusicVaultWindow(QMainWindow):
         label.setText(profile_description(combo.currentData()))
 
     def build_settings_page(self) -> QWidget:
+        from music_vault.ui.preferences import Preferences, group
+
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(14)
-
-        header = QFrame()
-        header.setObjectName("TopHeader")
-        header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(22, 18, 22, 18)
-
+        layout.setSpacing(8)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 8, 2, 6)
         title = QLabel("Settings")
-        title.setObjectName("PageTitle")
-        subtitle = QLabel("Control Music Vault without editing files manually.")
-        subtitle.setObjectName("MutedLabel")
-
-        header_layout.addWidget(title)
-        header_layout.addWidget(subtitle)
-
-        settings_card = QFrame()
-        settings_card.setObjectName("Card")
-        settings_layout = QVBoxLayout(settings_card)
-        settings_layout.setContentsMargins(20, 20, 20, 20)
-        settings_layout.setSpacing(18)
-
-        release_title = QLabel("Release Readiness")
-        release_title.setObjectName("CardTitle")
+        title.setObjectName("AdminTitle")
+        header.addWidget(title, 1)
+        self.preferences = Preferences(page)
+        listening = self.preferences.section("Listening")
+        files = self.preferences.section("Files && library")
+        artwork = self.preferences.section("Artwork")
+        providers = self.preferences.section("Providers")
+        privacy = self.preferences.section("Privacy && shortcuts")
+        advanced = self.preferences.section("Advanced")
+        self.settings_scroll = self.preferences.widget(0)
+        release_title = QLabel("This installation")
 
         self.release_status = QLabel()
         self.release_status.setObjectName("StatusLine")
@@ -1818,7 +1765,6 @@ class MusicVaultWindow(QMainWindow):
         self.runtime_data_status.setObjectName("StatusLine")
         self.runtime_data_status.setWordWrap(True)
 
-        release_actions = QHBoxLayout()
         self.change_ffmpeg_btn = self.make_action_button(
             "Change FFmpeg Location", "folder", self.choose_ffmpeg_location
         )
@@ -1828,10 +1774,10 @@ class MusicVaultWindow(QMainWindow):
         self.reopen_guide_btn = self.make_action_button(
             "Reopen First-Run Guide", "refresh", self.reopen_first_run_guide
         )
-        release_actions.addWidget(self.change_ffmpeg_btn)
-        release_actions.addWidget(self.shortcut_btn)
-        release_actions.addWidget(self.reopen_guide_btn)
-        release_actions.addStretch(1)
+        shortcut_actions = QHBoxLayout()
+        shortcut_actions.addWidget(self.shortcut_btn)
+        shortcut_actions.addWidget(self.reopen_guide_btn)
+        shortcut_actions.addStretch()
 
         youtube_title = QLabel("YouTube Sync")
         youtube_title.setObjectName("CardTitle")
@@ -1956,7 +1902,7 @@ class MusicVaultWindow(QMainWindow):
         )
         self.settings_discogs_token.setAccessibleName("Personal Discogs token")
 
-        discogs_actions = QHBoxLayout()
+        discogs_actions = QGridLayout()
         save_discogs_token_btn = self.make_action_button(
             "Save Token", "settings", self.save_discogs_token
         )
@@ -1970,11 +1916,11 @@ class MusicVaultWindow(QMainWindow):
         discogs_guide_btn = self.make_action_button(
             "Open Discogs Token Setup Guide", "settings", self.open_discogs_token_guide
         )
-        discogs_actions.addWidget(save_discogs_token_btn)
-        discogs_actions.addWidget(remove_discogs_token_btn)
-        discogs_actions.addWidget(test_discogs_btn)
-        discogs_actions.addWidget(discogs_guide_btn)
-        discogs_actions.addStretch(1)
+        discogs_actions.addWidget(save_discogs_token_btn, 0, 0)
+        discogs_actions.addWidget(remove_discogs_token_btn, 0, 1)
+        discogs_actions.addWidget(test_discogs_btn, 1, 0)
+        discogs_actions.addWidget(discogs_guide_btn, 1, 1)
+        discogs_actions.setColumnStretch(2, 1)
 
         self.discogs_provider_status = QLabel()
         self.discogs_provider_status.setObjectName("StatusLine")
@@ -2034,14 +1980,11 @@ class MusicVaultWindow(QMainWindow):
         self.settings_metadata_scan_existing.setChecked(
             intelligence_settings["metadata_scan_existing_after_setup"]
         )
-        intelligence_options = QGridLayout()
-        intelligence_options.addWidget(self.settings_metadata_intelligence, 0, 0, 1, 2)
-        intelligence_options.addWidget(self.settings_metadata_discogs, 1, 0)
-        intelligence_options.addWidget(self.settings_metadata_musicbrainz, 1, 1)
-        intelligence_options.addWidget(self.settings_metadata_writeback, 2, 0)
-        intelligence_options.addWidget(self.settings_metadata_artwork, 2, 1)
-        intelligence_options.addWidget(self.settings_thumbnail_upgrade, 3, 0, 1, 2)
-        intelligence_options.addWidget(self.settings_metadata_scan_existing, 4, 0, 1, 2)
+        intelligence_options = QVBoxLayout()
+        intelligence_options.addWidget(self.settings_metadata_intelligence)
+        intelligence_options.addWidget(self.settings_metadata_discogs)
+        intelligence_options.addWidget(self.settings_metadata_musicbrainz)
+        intelligence_options.addWidget(self.settings_metadata_writeback)
 
         metadata_actions = QHBoxLayout()
         analyze_existing_btn = self.make_action_button(
@@ -2139,11 +2082,10 @@ class MusicVaultWindow(QMainWindow):
             "Automatically hide Party Mode controls"
         )
 
-        party_options_row = QHBoxLayout()
+        party_options_row = QVBoxLayout()
         party_options_row.addWidget(self.settings_party_reduced_motion)
         party_options_row.addWidget(self.settings_party_show_artwork)
         party_options_row.addWidget(self.settings_party_auto_hide)
-        party_options_row.addStretch(1)
 
         lyrics_title = QLabel("Party Mode Lyrics")
         lyrics_title.setObjectName("CardTitle")
@@ -2167,10 +2109,9 @@ class MusicVaultWindow(QMainWindow):
         self.settings_lyrics_online.clicked.connect(
             self.on_lyrics_online_setting_clicked
         )
-        lyrics_options_row = QHBoxLayout()
+        lyrics_options_row = QVBoxLayout()
         lyrics_options_row.addWidget(self.settings_lyrics_enabled)
         lyrics_options_row.addWidget(self.settings_lyrics_online)
-        lyrics_options_row.addStretch(1)
 
         self.lyrics_provider_status = QLabel("Lyrics Provider: LRCLIB")
         self.lyrics_provider_status.setObjectName("StatusLine")
@@ -2194,7 +2135,7 @@ class MusicVaultWindow(QMainWindow):
         lyrics_actions.addStretch(1)
 
         save_btn = QPushButton("Save Settings")
-        save_btn.setObjectName("PrimaryButton")
+        save_btn.setObjectName("SavePreferences")
         save_btn.setIcon(
             ui_icon(
                 "settings",
@@ -2231,7 +2172,7 @@ class MusicVaultWindow(QMainWindow):
             self.on_artist_image_setting_clicked
         )
 
-        artist_images_row = QHBoxLayout()
+        artist_images_row = QGridLayout()
         self.refresh_missing_artist_images_btn = self.make_action_button(
             "Refresh Missing Artist Photos",
             "refresh",
@@ -2251,10 +2192,10 @@ class MusicVaultWindow(QMainWindow):
             "folder",
             self.open_artist_image_cache_folder,
         )
-        artist_images_row.addWidget(self.refresh_missing_artist_images_btn)
-        artist_images_row.addWidget(clear_artist_images_btn)
-        artist_images_row.addWidget(open_artist_images_btn)
-        artist_images_row.addStretch(1)
+        artist_images_row.addWidget(self.refresh_missing_artist_images_btn, 0, 0)
+        artist_images_row.addWidget(open_artist_images_btn, 0, 1)
+        artist_images_row.addWidget(clear_artist_images_btn, 1, 0)
+        artist_images_row.setColumnStretch(2, 1)
 
         self.artist_images_status = QLabel()
         self.artist_images_status.setObjectName("StatusLine")
@@ -2266,8 +2207,6 @@ class MusicVaultWindow(QMainWindow):
         self.source_maintenance_status = QLabel()
         self.source_maintenance_status.setObjectName("StatusLine")
         self.source_maintenance_status.setWordWrap(True)
-
-        maintenance_row = QHBoxLayout()
 
         open_data_btn = self.make_action_button(
             "Open Runtime Data Folder", "folder", self.open_data_folder
@@ -2288,12 +2227,10 @@ class MusicVaultWindow(QMainWindow):
             "Review Missing Files", "warning", self.remove_missing_tracks,
         )
 
-        maintenance_row.addWidget(open_data_btn)
-        maintenance_row.addWidget(open_source_root_btn)
-        maintenance_row.addWidget(clear_failed_btn)
-        maintenance_row.addWidget(refresh_btn)
-        maintenance_row.addWidget(clean_btn)
-        maintenance_row.addStretch(1)
+        file_actions = QHBoxLayout()
+        file_actions.addWidget(open_data_btn)
+        file_actions.addWidget(open_source_root_btn)
+        file_actions.addStretch()
 
         status_title = QLabel("Status")
         status_title.setObjectName("CardTitle")
@@ -2322,90 +2259,59 @@ class MusicVaultWindow(QMainWindow):
         self.app_status_line.setObjectName("StatusLine")
         self.app_status_line.setWordWrap(True)
 
-        settings_layout.addWidget(release_title)
-        settings_layout.addWidget(self.release_status)
-        settings_layout.addWidget(self.runtime_data_status)
-        settings_layout.addLayout(release_actions)
-        settings_layout.addSpacing(10)
-        settings_layout.addWidget(youtube_title)
-        settings_layout.addWidget(self.api_key_status)
-        settings_layout.addLayout(key_row)
-        settings_layout.addWidget(folder_label)
-        settings_layout.addLayout(folder_row)
-        settings_layout.addWidget(quality_label)
-        settings_layout.addWidget(self.settings_download_quality_profile)
-        settings_layout.addWidget(self.settings_quality_description)
-        settings_layout.addWidget(self.settings_quality)
-        settings_layout.addWidget(ffmpeg_location_label)
-        settings_layout.addWidget(self.settings_ffmpeg_location)
-        settings_layout.addSpacing(10)
-        settings_layout.addWidget(metadata_title)
-        settings_layout.addWidget(metadata_description)
-        settings_layout.addWidget(discogs_notice)
-        settings_layout.addWidget(discogs_token_label)
-        settings_layout.addWidget(self.settings_discogs_token)
-        settings_layout.addLayout(discogs_actions)
-        settings_layout.addWidget(self.discogs_provider_status)
-        settings_layout.addLayout(intelligence_options)
-        settings_layout.addLayout(metadata_actions)
-        settings_layout.addWidget(self.metadata_intelligence_status)
-        settings_layout.addSpacing(10)
-        settings_layout.addWidget(party_mode_title)
-        settings_layout.addWidget(party_mode_description)
-        settings_layout.addLayout(party_controls)
-        settings_layout.addLayout(party_options_row)
-        settings_layout.addSpacing(10)
-        settings_layout.addWidget(lyrics_title)
-        settings_layout.addWidget(lyrics_description)
-        settings_layout.addLayout(lyrics_options_row)
-        settings_layout.addWidget(self.lyrics_provider_status)
-        settings_layout.addWidget(self.lyrics_cache_status)
-        settings_layout.addLayout(lyrics_actions)
-        settings_layout.addWidget(save_btn)
-        settings_layout.addSpacing(10)
-        settings_layout.addWidget(artist_images_title)
-        settings_layout.addWidget(artist_images_description)
-        settings_layout.addWidget(self.settings_artist_images_enabled)
-        settings_layout.addLayout(artist_images_row)
-        settings_layout.addWidget(self.artist_images_status)
-        settings_layout.addSpacing(10)
-        settings_layout.addWidget(maintenance_title)
-        settings_layout.addWidget(self.source_maintenance_status)
-        settings_layout.addLayout(maintenance_row)
-        settings_layout.addSpacing(10)
-        settings_layout.addWidget(status_title)
-        settings_layout.addWidget(self.ffmpeg_status)
-        settings_layout.addWidget(self.db_status)
-        settings_layout.addWidget(self.config_status)
-        settings_layout.addWidget(self.quality_inventory_status)
-        settings_layout.addWidget(self.app_status_line)
-        settings_layout.addStretch(1)
-
-        self.settings_scroll = QScrollArea()
-        self.settings_scroll.setObjectName("SettingsScroll")
-        self.settings_scroll.setWidgetResizable(True)
-        self.settings_scroll.setWidget(settings_card)
-        self.settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-
-        layout.addWidget(header)
-        layout.addWidget(self.settings_scroll, 1)
+        self.save_preferences_button = save_btn
+        header.addWidget(save_btn)
+        layout.addLayout(header)
+        layout.addWidget(self.preferences, 1)
+        group(listening, party_mode_title, party_mode_description, party_controls, party_options_row)
+        group(listening, lyrics_title, lyrics_description, lyrics_options_row,
+              self.lyrics_provider_status, self.lyrics_cache_status, lyrics_actions)
+        group(files, "Downloads", folder_label, folder_row, quality_label,
+              self.settings_download_quality_profile, self.settings_quality_description, self.settings_quality)
+        group(files, maintenance_title, self.source_maintenance_status, file_actions, clean_btn)
+        group(files, "Import and sync quality", self.quality_inventory_status)
+        group(artwork, "Album covers",
+              "For one track, right-click and choose Find album art. Automatic covers require "
+              "metadata matching and Discogs in Providers. Existing locks stay in effect.",
+              self.settings_metadata_artwork, self.settings_thumbnail_upgrade)
+        group(artwork, artist_images_title, artist_images_description, self.settings_artist_images_enabled,
+              artist_images_row, self.artist_images_status)
+        group(providers, youtube_title, self.api_key_status, key_row)
+        group(providers, metadata_title, metadata_description, intelligence_options,
+              self.settings_metadata_scan_existing, metadata_actions, self.metadata_intelligence_status)
+        group(providers, "Discogs", discogs_notice, discogs_token_label,
+              self.settings_discogs_token, discogs_actions, self.discogs_provider_status)
+        group(privacy, "Local history",
+              "Likes and listening history are stored on this computer. You can review history from "
+              "Recently Played. Lyrics, artist photos and catalogue matching have separate online controls.",
+              self.make_action_button("View listening history", "history", self.listening_library.open_history))
+        group(privacy, "Shortcuts",
+              "Ctrl+K   Search everywhere       Ctrl+F   Filter this view\n"
+              "Alt+Left / Right   Back / Forward       Ctrl+Shift+Q   Queue\n"
+              "Space   Play or pause       F11   Party Mode       Esc   Dismiss",
+              shortcut_actions)
+        group(advanced, "Sync tools", ffmpeg_location_label, self.settings_ffmpeg_location,
+              self.change_ffmpeg_btn, self.ffmpeg_status)
+        group(advanced, status_title, self.db_status, self.config_status, self.app_status_line, refresh_btn)
+        group(advanced, release_title, self.release_status, self.runtime_data_status)
+        group(advanced, "Failure history",
+              "Clearing the list removes recorded failures. It does not repair or download files.",
+              clear_failed_btn)
+        for section in (listening, files, artwork, providers, privacy, advanced):
+            section.addStretch(1)
 
         return page
 
     def build_player_bar(self) -> QWidget:
         bar = QFrame()
         bar.setObjectName("PlayerBar")
-        bar.setFixedHeight(144)
-
+        bar.setFixedHeight(96)
         layout = QGridLayout(bar)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setHorizontalSpacing(12)
-        layout.setColumnMinimumWidth(0, 190)
-        layout.setColumnMinimumWidth(1, 320)
-        layout.setColumnMinimumWidth(2, 190)
-        layout.setColumnStretch(0, 1)
-        layout.setColumnStretch(1, 0)
-        layout.setColumnStretch(2, 1)
+        layout.setContentsMargins(16, 6, 16, 6)
+        layout.setHorizontalSpacing(8)
+        # Equal wings keep the transport centered even with long credits or a docked queue.
+        for column, weight in enumerate((3, 4, 3)):
+            layout.setColumnStretch(column, weight)
 
         left_region = QFrame()
         left_region.setObjectName("PlayerRegion")
@@ -2416,10 +2322,10 @@ class MusicVaultWindow(QMainWindow):
 
         self.cover_art = QLabel()
         self.cover_art.setObjectName("CoverArt")
-        self.cover_art.setFixedSize(76, 76)
+        self.cover_art.setFixedSize(64, 64)
         self.cover_art.setAlignment(Qt.AlignCenter)
         self._dock_art = SleeveBinding(
-            self.thumbnail_cache, self.cover_art, 72, radius=10.0,
+            self.thumbnail_cache, self.cover_art, 64, radius=10.0,
             placeholder=render_icon_pixmap("music-note", 30, COLORS["text_primary"]),
         )
 
@@ -2433,26 +2339,38 @@ class MusicVaultWindow(QMainWindow):
         self.now_artist = ElidedLabel("Double-click a song to play")
         self.now_artist.setObjectName("MutedLabel")
 
+        self.transport_note = ElidedLabel()
+        self.transport_note.setObjectName("TransportNote")
+        self.transport_note.hide()
+        self.player.mediaStatusChanged.connect(self._transport_note)
+        self.player.playbackStateChanged.connect(self._transport_note)
+        self.player.errorOccurred.connect(self._transport_note)
+        self.audio_output.mutedChanged.connect(self._transport_note)
         track_info.addStretch(1)
         track_info.addWidget(self.now_title)
         track_info.addWidget(self.now_artist)
+        track_info.addWidget(self.transport_note)
         track_info.addStretch(1)
         left_layout.addWidget(self.cover_art)
         left_layout.addLayout(track_info, 1)
         left_layout.addWidget(self.listening_library.like_button(bar))
+        self._dock_art.master.changed.connect(self.room.set_track)
+        self._context_links = [
+            ContextLink(widget, self.listening.return_to_context)
+            for widget in (self.cover_art, self.now_title)
+        ]
 
         self.player_center = QFrame()
         self.player_center.setObjectName("PlayerCenter")
-        self.player_center.setMinimumWidth(320)
-        self.player_center.setMaximumWidth(420)
+        self.player_center.setMinimumWidth(260)
+        self.player_center.setMaximumWidth(580)
         center_layout = QVBoxLayout(self.player_center)
         center_layout.setContentsMargins(0, 0, 0, 0)
-        center_layout.setSpacing(6)
+        center_layout.setSpacing(3)
 
         controls = QHBoxLayout()
         controls.setSpacing(10)
         controls.addStretch(1)
-
         self.prev_btn = IconButton(
             "previous", "Previous track", size=22, variant="circle", parent=bar
         )
@@ -2483,50 +2401,6 @@ class MusicVaultWindow(QMainWindow):
         )
         self.next_btn.setObjectName("CircleButton")
         self.next_btn.clicked.connect(self.play_next)
-
-        controls.addWidget(self.prev_btn)
-        controls.addWidget(self.play_btn)
-        controls.addWidget(self.next_btn)
-        controls.addStretch(1)
-
-        self.progress_slider = QSlider(Qt.Horizontal)
-        self.progress_slider.setObjectName("ProgressSlider")
-        self.progress_slider.setAccessibleName("Playback position")
-        self.progress_slider.sliderPressed.connect(self.on_slider_pressed)
-        self.progress_slider.sliderReleased.connect(self.on_slider_released)
-
-        time_row = QHBoxLayout()
-        self.elapsed_label = QLabel("0:00")
-        self.elapsed_label.setObjectName("TinyLabel")
-        self.duration_label = QLabel("0:00")
-        self.duration_label.setObjectName("TinyLabel")
-        time_row.addWidget(self.elapsed_label)
-        time_row.addStretch(1)
-        time_row.addWidget(self.duration_label)
-
-        center_layout.addLayout(controls)
-        center_layout.addWidget(self.progress_slider)
-        center_layout.addLayout(time_row)
-
-        right_region = QFrame()
-        right_region.setObjectName("PlayerRegion")
-        right_region.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        right_layout = QVBoxLayout(right_region)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(8)
-
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(6)
-        mode_row.addStretch(1)
-
-        self.autoplay_btn = QPushButton("Auto")
-        self.autoplay_btn.setObjectName("ModeButtonActive")
-        self.autoplay_btn.setIcon(ui_icon("autoplay", 16))
-        self.autoplay_btn.setFixedWidth(58)
-        self.autoplay_btn.setToolTip("Toggle autoplay next track")
-        self.autoplay_btn.setAccessibleName("Toggle autoplay")
-        self.autoplay_btn.clicked.connect(self.toggle_autoplay)
-
         self.shuffle_btn = QPushButton()
         self.shuffle_btn.setObjectName("ModeButton")
         self.shuffle_btn.setIcon(ui_icon("shuffle", 17))
@@ -2542,13 +2416,52 @@ class MusicVaultWindow(QMainWindow):
         self.repeat_btn.setToolTip("Cycle repeat mode")
         self.repeat_btn.setAccessibleName("Cycle repeat mode")
         self.repeat_btn.clicked.connect(self.cycle_repeat)
+        self.play_btn.setFixedSize(42, 42)
+        for button in (self.shuffle_btn, self.prev_btn, self.play_btn, self.next_btn, self.repeat_btn):
+            if button is not self.play_btn:
+                button.setFixedSize(34, 34)
+            button.setCursor(Qt.PointingHandCursor)
+            controls.addWidget(button)
+        controls.addStretch(1)
 
-        self.queue_label = QLabel("Q: 0")
-        self.queue_label.setObjectName("TinyLabel")
-        self.queue_label.setFixedWidth(40)
-        self.queue_label.setAlignment(Qt.AlignCenter)
-        self.queue_label.setToolTip("Songs queued to play next")
+        self.progress_slider = QSlider(Qt.Horizontal)
+        self.progress_slider.setObjectName("ProgressSlider")
+        self.progress_slider.setAccessibleName("Playback position")
+        self.progress_slider.sliderPressed.connect(self.on_slider_pressed)
+        self.progress_slider.sliderReleased.connect(self.on_slider_released)
 
+        time_row = QHBoxLayout()
+        self.elapsed_label = QLabel("0:00")
+        self.elapsed_label.setObjectName("TinyLabel")
+        self.duration_label = QLabel("0:00")
+        self.duration_label.setObjectName("TinyLabel")
+        self.progress_slider.setFixedHeight(22)
+        self.elapsed_label.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
+        self.elapsed_label.setMinimumWidth(40)
+        self.duration_label.setMinimumWidth(40)
+        time_row.setSpacing(9)
+        time_row.addWidget(self.elapsed_label)
+        time_row.addWidget(self.progress_slider, 1)
+        time_row.addWidget(self.duration_label)
+        center_layout.addStretch(1)
+        center_layout.addLayout(controls)
+        center_layout.addLayout(time_row)
+        center_layout.addStretch(1)
+
+        right_region = QFrame()
+        right_region.setObjectName("PlayerRegion")
+        right_region.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        right_layout = QHBoxLayout(right_region)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(5)
+        right_layout.addStretch(1)
+        self.autoplay_btn = QPushButton("Auto")
+        self.autoplay_btn.setObjectName("ModeButtonActive")
+        self.autoplay_btn.setIcon(ui_icon("autoplay", 16))
+        self.autoplay_btn.setFixedWidth(58)
+        self.autoplay_btn.setToolTip("Toggle autoplay next track")
+        self.autoplay_btn.setAccessibleName("Toggle autoplay")
+        self.autoplay_btn.clicked.connect(self.toggle_autoplay)
         self.party_mode_btn = IconButton(
             "party-mode",
             "Party Mode (F11)",
@@ -2559,16 +2472,6 @@ class MusicVaultWindow(QMainWindow):
         )
         self.party_mode_btn.setObjectName("CircleButton")
         self.party_mode_btn.clicked.connect(self.toggle_party_mode)
-
-        mode_row.addWidget(self.autoplay_btn)
-        mode_row.addWidget(self.shuffle_btn)
-        mode_row.addWidget(self.repeat_btn)
-        mode_row.addWidget(self.queue_label)
-        mode_row.addWidget(self.party_mode_btn)
-
-        volume_row = QHBoxLayout()
-        volume_row.setSpacing(8)
-        volume_row.addStretch(1)
         self.volume_icon = VolumeButton(bar)
         self.volume_icon.clicked.connect(self.toggle_mute)
         self.audio_output.mutedChanged.connect(self.update_volume_icon)
@@ -2576,19 +2479,20 @@ class MusicVaultWindow(QMainWindow):
         self.volume_slider.setObjectName("VolumeSlider")
         self.volume_slider.setAccessibleName("Playback volume")
         self.volume_slider.setMinimumWidth(96)
-        self.volume_slider.setMaximumWidth(150)
+        self.volume_slider.setMaximumWidth(118)
         self.volume_slider.setRange(0, 100)
         self.initialize_volume_controls()
         self.volume_slider.valueChanged.connect(self.on_volume_changed)
         self.update_volume_icon()
-        volume_row.addWidget(self.volume_icon)
-        volume_row.addWidget(self.volume_slider, 1)
-
-        right_layout.addStretch(1)
-        right_layout.addLayout(mode_row)
-        right_layout.addLayout(volume_row)
-        right_layout.addStretch(1)
-
+        self.queue_label = self.listening.queue_button
+        for button, width in (
+            (self.autoplay_btn, 64), (self.queue_label, 54), (self.party_mode_btn, 34),
+            (self.volume_icon, 30),
+        ):
+            button.setFixedSize(width, 34)
+            button.setCursor(Qt.PointingHandCursor)
+            right_layout.addWidget(button)
+        right_layout.addWidget(self.volume_slider)
         layout.addWidget(left_region, 0, 0)
         layout.addWidget(self.player_center, 0, 1)
         layout.addWidget(right_region, 0, 2)
@@ -2616,7 +2520,7 @@ class MusicVaultWindow(QMainWindow):
 
 
     def apply_styles(self) -> None:
-        self.setStyleSheet(application_stylesheet())
+        self.setStyleSheet(application_stylesheet() + room_stylesheet())
 
 
     def rebuild_track_row_map(self) -> dict[int, int]:
@@ -2705,17 +2609,20 @@ class MusicVaultWindow(QMainWindow):
         self._styled_now_playing_track_id = None
 
         self.track_count_card.value_label.setText(str(len(tracks)))
-        self.track_count_label.setText(f"Songs · {len(tracks)}")
-
-        if title and hasattr(self, "page_title"):
-            self.page_title.setText(title)
-
-        if subtitle and hasattr(self, "page_subtitle"):
-            self.page_subtitle.setText(subtitle)
-
+        self.page_subtitle.setText(subtitle or "")
         self.update_managed_playlist_presentation()
+        self.listening_library.refresh_favorites()
+        self.heading.show_view(title, self.library_table.track_model.rows(), self.listening.detail_summary())
+        self.page_title.setAccessibleDescription(self.page_subtitle.text())
+        self.listening.update_toolbar()
 
         if not tracks and hasattr(self, "library_empty_state"):
+            local = self.current_view_kind == "library"
+            action = self.library_empty_state.action_button
+            self._empty_hidden = bool(hidden)
+            label = "Review missing files" if hidden else "Import folder" if local else "Browse tracks"
+            action.setText(label)
+            action.setAccessibleName(label)
             if self.current_view_kind == "custom":
                 self.library_empty_state.title_label.setText("This playlist is empty")
                 self.library_empty_state.description_label.setText(
@@ -2725,6 +2632,12 @@ class MusicVaultWindow(QMainWindow):
                 self.library_empty_state.title_label.setText("No visible tracks here")
                 self.library_empty_state.description_label.setText(
                     "Use Review Missing Files to restore hidden tracks."
+                )
+            elif not local:
+                self.library_empty_state.title_label.setText("No tracks here yet")
+                self.library_empty_state.description_label.setText(
+                    "Downloads appear here after a successful import." if self.current_view_kind == "downloaded"
+                    else "Browse all tracks to find something else to listen to."
                 )
             else:
                 self.library_empty_state.title_label.setText(
@@ -2739,6 +2652,19 @@ class MusicVaultWindow(QMainWindow):
         self.apply_now_playing_row_state()
         self.update_metadata_action_state()
         self.write_app_status()
+
+    def _empty_track_action(self):
+        if getattr(self, "_empty_hidden", False):
+            self.remove_missing_tracks()
+        elif self.current_view_kind == "library":
+            self.import_music_folder()
+        else:
+            self.listening.navigate(Route("library", label="Tracks"))
+
+    def _open_selected_playlist(self):
+        item = self.playlists.currentItem()
+        if item is not None:
+            self.on_playlist_clicked(item)
 
     def update_managed_playlist_presentation(self) -> None:
         badge = getattr(self, "playlist_managed_badge", None)
@@ -2793,8 +2719,6 @@ class MusicVaultWindow(QMainWindow):
                 "managing_source_id": managing_source_id,
             })
             self.playlists.addItem(item)
-
-        add_sidebar_item("+ New Playlist", "new")
 
         for playlist in self.db.list_playlists():
             add_sidebar_item(
@@ -2870,6 +2794,8 @@ class MusicVaultWindow(QMainWindow):
         QTimer.singleShot(0, restore_scroll)
 
     def _request_browser_summaries(self, kind: str) -> None:
+        self.retry_browser_btn.hide()
+        self.uncatalogued_btn.hide()
         revision = browser_revision(self.db.conn)
         browser_kind = BrowserKind(kind)
         cached = self.browser_summary_cache.get(browser_kind, revision)
@@ -2918,6 +2844,7 @@ class MusicVaultWindow(QMainWindow):
     ) -> None:
         if self._active_browser_kind != kind or self.current_view_kind != kind:
             return
+        self.retry_browser_btn.show()
         self.track_count_card.value_label.setText("0")
         self.browser_view.set_view_state(
             MediaGridState.ERROR,
@@ -2931,22 +2858,21 @@ class MusicVaultWindow(QMainWindow):
         return f"{count} track" if int(count) == 1 else f"{count} tracks"
 
     def _album_media_item(self, summary: AlbumSummary) -> MediaItem:
-        details = []
+        facts = []
         if summary.edition_count > 1:
-            # Canonical grouping is the card's most useful new evidence. Keep
-            # it ahead of lower-priority year/track details so compact cards do
-            # not elide the edition count.
-            details.append(f"{summary.edition_count} editions")
-        details.append(summary.album_artist)
+            facts.append(f"{summary.edition_count} editions")
         if summary.canonical_year:
-            details.append(summary.canonical_year)
-        details.append(self._track_count_text(summary.track_count))
+            facts.append(str(summary.canonical_year))
+        facts.append(self._track_count_text(summary.track_count))
+        credit = "Not grouped by album" if summary.key.virtual_kind else summary.album_artist
         cover_path = summary.representative_cover_path
         return MediaItem(
             key=summary.browser_key,
             kind=MediaKind.ALBUM,
             title=summary.album_title,
-            subtitle=" • ".join(details),
+            subtitle=" • ".join(filter(None, (credit, *facts))),
+            credit_line=credit,
+            facts="  ·  ".join(facts),
             artwork_path=cover_path,
             cover_alternatives=summary.cover_alternatives,
             image_state=(MediaImageState.LOADING if cover_path else MediaImageState.MISSING),
@@ -2970,6 +2896,8 @@ class MusicVaultWindow(QMainWindow):
             kind=MediaKind.ARTIST,
             title=summary.display_name,
             subtitle=" • ".join(details),
+            credit_line=details[0],
+            facts="  ·  ".join(details[1:]),
             artwork_path=None,
             image_state=MediaImageState.MISSING,
         )
@@ -3007,6 +2935,12 @@ class MusicVaultWindow(QMainWindow):
 
         proxy.set_filter_text(self.search_box.text() if hasattr(self, "search_box") else "")
         self.track_count_card.value_label.setText(str(proxy.rowCount()))
+        self.heading.set_count(proxy.rowCount(), len(summaries))
+        self.heading.count.show()
+        self.retry_browser_btn.hide()
+        self.uncatalogued_btn.setVisible(kind == "albums" and any(
+            summary.key.virtual_kind == "singles_uncatalogued" for summary in summaries
+        ))
         if not summaries:
             title = "No albums yet" if kind == "albums" else "No artists yet"
             description = (
@@ -3037,11 +2971,7 @@ class MusicVaultWindow(QMainWindow):
         self.current_playlist_id = None
         self.current_playlist_name = "Albums"
         self.library_content_stack.setCurrentIndex(1)
-        self.page_title.setText("Albums")
-        self.page_subtitle.setText("Browse your collection by album.")
-        self.browser_title.setText("Albums")
-        self.browser_hint.setText("Click an album to view its tracks")
-        self.browser_action_btn.setVisible(False)
+        self._show_browser_heading("Albums")
         self._activate_browser_view("albums")
         self._request_browser_summaries("albums")
 
@@ -3050,15 +2980,24 @@ class MusicVaultWindow(QMainWindow):
         self.current_playlist_id = None
         self.current_playlist_name = "Artists"
         self.library_content_stack.setCurrentIndex(1)
-        self.page_title.setText("Artists")
-        self.page_subtitle.setText("Browse your collection by artist.")
-        self.browser_title.setText("Artists")
-        self.browser_hint.setText("Click an artist to view their tracks")
-        self.browser_action_btn.setVisible(
-            not bool(self.config.get("artist_image_fetch_enabled", False))
-        )
+        self._show_browser_heading("Artists")
         self._activate_browser_view("artists")
         self._request_browser_summaries("artists")
+
+    def _show_browser_heading(self, label):
+        self.artist_section_selector.hide()
+        self.playlist_managed_badge.hide()
+        self.page_subtitle.clear()
+        self.heading.show_view(label, ())
+        self.heading.count.hide()
+        self.listening.update_toolbar()
+
+    def _open_uncatalogued(self) -> None:
+        if self.current_view_kind == "albums":
+            for summary in self._browser_summary_maps["albums"].values():
+                if summary.key.virtual_kind == "singles_uncatalogued":
+                    self.open_album(summary.browser_key)
+                    return
 
     def open_browser_item(self, browser_key: str) -> None:
         if self._active_browser_kind == "albums":
@@ -3148,7 +3087,7 @@ class MusicVaultWindow(QMainWindow):
         dpr = self.browser_view.devicePixelRatioF()
         model.set_thumbnail_generation(self.thumbnail_cache.generation)
         for browser_key in browser_keys:
-            model.request_thumbnail(browser_key, 156, dpr)
+            model.request_thumbnail(browser_key, MediaCardDelegate.ARTWORK_SIZE, dpr)
 
         if kind != "artists":
             return
@@ -3296,6 +3235,9 @@ class MusicVaultWindow(QMainWindow):
             result.status is ArtistImageStatus.RESOLVED
             and result.cache_file is not None
         ):
+            route = self.listening.content_route
+            if route.kind == "artist_tracks" and route.entity_key == summary.key:
+                self.heading.show_artist(route, result.cache_file)
             self.artist_browser_model.replace_item(
                 browser_key,
                 artwork_path=str(result.cache_file),
@@ -3690,7 +3632,7 @@ class MusicVaultWindow(QMainWindow):
         self.load_library(
             self.db.list_tracks(),
             "Library",
-            "Your local music collection, synced and ready."
+            "Your local music collection."
         )
 
     def on_playlist_clicked(self, item: QListWidgetItem) -> None:
@@ -4170,6 +4112,8 @@ class MusicVaultWindow(QMainWindow):
             )
             enabled = table_active and len(self.selected_track_ids()) == 1
             action.setEnabled(enabled)
+            if hasattr(self, "queue_next_btn"):
+                self.queue_next_btn.setEnabled(enabled)
             if hasattr(self, "find_art_action"):
                 self.find_art_action.setEnabled(enabled)
 
@@ -4362,6 +4306,8 @@ class MusicVaultWindow(QMainWindow):
         }
         if hasattr(self, "listening"):
             self.base_playback_context["route"] = self.listening.content_route
+            if self.listening.history.current.route == self.listening.content_route:
+                self.base_playback_context["view"] = self.listening._capture_view()
 
     def base_track_ids(self) -> list[int]:
         if self.base_playback_context:
@@ -4584,7 +4530,9 @@ class MusicVaultWindow(QMainWindow):
         if transport is not None:
             transport.schedule_update()
         if hasattr(self, "queue_label"):
-            self.queue_label.setText(f"Q: {len(self.manual_queue)}")
+            count = len(self.manual_queue)
+            self.queue_label.setText(str(count))
+            self.queue_label.setAccessibleName(f"Playback queue, {count} added by you")
         party_window = getattr(self, "party_mode_window", None)
         if party_window is not None and getattr(self, "party_mode_active", False):
             party_window.refresh_from_host()
@@ -4649,6 +4597,9 @@ class MusicVaultWindow(QMainWindow):
         except Exception:
             favorite_action = None
         menu.addSeparator()
+        artist_action = menu.addAction("Go to artist")
+        album_action = menu.addAction("Go to album")
+        menu.addSeparator()
         show_folder_action = menu.addAction("Show in Folder")
         show_folder_action.setIcon(ui_icon("folder", 18))
         artwork_action = menu.addAction("Find album art…")
@@ -4672,6 +4623,8 @@ class MusicVaultWindow(QMainWindow):
             self.find_album_art(track_id)
         elif favorite_action is not None and action == favorite_action:
             self.listening_library.toggle_favorite(track_id)
+        elif action in (artist_action, album_action):
+            self.listening.row_action(track_id, "artist" if action == artist_action else "album")
 
     def show_track_in_folder(self, track_id: int | None) -> None:
         """Open the stored track's containing folder without moving or playing it."""
@@ -4893,6 +4846,25 @@ class MusicVaultWindow(QMainWindow):
             party_window.refresh_from_host()
         self.write_app_status()
 
+    def _transport_note(self, *_args):
+        # Read the one active backend; a late signal from an old track is not authoritative.
+        status = self.player.mediaStatus()
+        state = self.player.playbackState()
+        details = []
+        media = QMediaPlayer.MediaStatus
+        if self.audio_output.isMuted():
+            details.append("Muted")
+        if status == media.InvalidMedia or self.player.error() != QMediaPlayer.Error.NoError:
+            details.append("Unavailable")
+        elif status in {media.LoadingMedia, media.StalledMedia}:
+            details.append("Waiting for audio")
+        elif state == QMediaPlayer.PausedState:
+            details.append("Paused")
+        elif status == media.EndOfMedia:
+            details.append("Finished")
+        self.transport_note.setText("  ·  ".join(details))
+        self.transport_note.setVisible(bool(details))
+
     def on_playback_state_changed(self, state) -> None:
         if state == QMediaPlayer.PlayingState:
             self.play_btn.setIcon(
@@ -4981,6 +4953,8 @@ class MusicVaultWindow(QMainWindow):
                 for track in self._with_cover_sources(tracks):
                     self.library_table.replace_track(track)
                 self.apply_now_playing_row_state()
+                if visible and self.current_view_kind == "album_tracks":
+                    self.heading.show_view(self.page_title.fullText(), self.library_table.track_model.rows())
         if self.current_track_id in changes:
             self.set_cover_art(changes[self.current_track_id].after.value("artwork"))
             if self.party_mode_window is not None and self.party_mode_active:
@@ -5041,6 +5015,8 @@ class MusicVaultWindow(QMainWindow):
             source_count = proxy.sourceModel().rowCount() if proxy.sourceModel() else 0
             proxy.set_filter_text(text)
             self.track_count_card.value_label.setText(str(proxy.rowCount()))
+            if hasattr(self, "heading"):
+                self.heading.set_count(proxy.rowCount(), source_count)
             if self.browser_view.view_state() not in {
                 MediaGridState.LOADING,
                 MediaGridState.ERROR,
@@ -5070,6 +5046,8 @@ class MusicVaultWindow(QMainWindow):
 
         self.library_table.set_filter(text)
         visible_count = self.library_table.visible_track_count()
+        if hasattr(self, "heading"):
+            self.heading.set_count(visible_count, self.library_table.total_track_count())
 
         if hasattr(self, "library_body_stack"):
             if self.library_table.total_track_count() == 0:
@@ -6257,9 +6235,22 @@ class MusicVaultWindow(QMainWindow):
         publisher = self.status_publisher
         if publisher.ffmpeg is not None:
             self._last_ffmpeg_discovery = publisher.ffmpeg
+        status = publisher.snapshot
+        center = getattr(self, "sync_center", None)
+        if center is not None:
+            if not center.start_allowed:
+                note = "Sync is paused for this session."
+            elif not self.youtube_key_stored():
+                note = "Set up YouTube in Settings → Providers."
+            elif status.tools_pending:
+                note = "Checking sync tools…"
+            elif not (publisher.ffmpeg and publisher.ffmpeg.ready and status.acquisition.ready):
+                note = "Check sync tools in Settings → Advanced."
+            else:
+                note = "Sync runs only when you start it."
+            center.sync_health.setText(f"{note} Local files play without sync.")
         if not hasattr(self, "ffmpeg_status"):
             return
-        status = publisher.snapshot
         parts = ["Local library: Ready. Playback does not require YouTube or an API key."]
         if status.files_pending:
             parts.append("Checking local file availability…")
@@ -6544,8 +6535,37 @@ class MusicVaultWindow(QMainWindow):
         self.refresh_lyrics_cache_status()
         self.refresh_artist_cache_status()
 
+    def _size_workspace(self):
+        width = self.width()
+        self.sidebar.setFixedWidth(192 if width < 1220 else 212)
+        for button in self.sidebar_button_group.buttons():
+            button.setFixedHeight(34 if self.height() < 665 else 39)
+        pad = 13 if width < 1080 else 20 if width < 1220 else 30
+        self.room_layout.setContentsMargins(pad, 4, pad, 6)
+        self.listening.panel.setFixedWidth(272 if width < 1080 else 294 if width < 1250 else 326)
+        self.listening.update_toolbar()
+        self._notice.reposition()
+
+    def position_queue(self):
+        """Keep the queue docked only when neither surface has to be clipped."""
+        panel = self.listening.panel
+        floating = self.width() < 1080 or self.pages.currentIndex() != 0
+        if floating != self._floating_queue:
+            if floating:
+                self._body.removeWidget(panel)
+            else:
+                self._body.addWidget(panel)
+            self._floating_queue = floating
+        if floating:
+            panel.setGeometry(self.centralWidget().width() - panel.width(), 0, panel.width(),
+                              max(1, self.centralWidget().height() - self.player_bar.height()))
+            panel.raise_()
+            self._notice.raise_()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if hasattr(self, "_notice"):
+            self._size_workspace()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

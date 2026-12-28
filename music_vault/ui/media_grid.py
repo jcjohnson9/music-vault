@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from html import escape
 from dataclasses import dataclass, replace
 from enum import IntEnum, StrEnum
 from pathlib import Path
@@ -41,6 +42,8 @@ from PySide6.QtWidgets import (
 from music_vault.ui.icons import render_icon_pixmap
 from music_vault.ui.theme import COLORS, RADII, TYPOGRAPHY
 from music_vault.ui.thumbnail_cache import make_thumbnail_key
+from music_vault.ui.sleeve_placeholders import paint_placeholder
+from music_vault.ui.room_style import CURRENT, HOVER, INK, SECONDARY
 
 
 class MediaKind(StrEnum):
@@ -72,6 +75,8 @@ class MediaRole(IntEnum):
     IMAGE_STATE = KEY + 6
     HAS_CACHED_IMAGE = KEY + 7
     SOURCE_URL = KEY + 8
+    CREDIT_LINE = KEY + 9
+    FACTS = KEY + 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +90,8 @@ class MediaItem:
     has_cached_image: bool = False
     source_url: str | None = None
     cover_alternatives: tuple[str, ...] = ()
+    credit_line: str = ""
+    facts: str = ""
 
     def __post_init__(self) -> None:
         key = str(self.key).strip()
@@ -132,7 +139,8 @@ class MediaGridModel(QAbstractListModel):
         if role == int(Qt.ItemDataRole.DisplayRole):
             return item.title
         if role == int(Qt.ItemDataRole.ToolTipRole):
-            return item.title if not item.subtitle else f"{item.title}\n{item.subtitle}"
+            hint = item.title if not item.subtitle else f"{item.title}\n{item.subtitle}"
+            return "<qt>" + escape(hint).replace("\n", "<br>") + "</qt>" if "<" in hint else hint
         if role == int(Qt.ItemDataRole.AccessibleTextRole):
             label = "Album" if item.kind == MediaKind.ALBUM else "Artist"
             return f"{label}: {item.title}" + (f", {item.subtitle}" if item.subtitle else "")
@@ -152,6 +160,10 @@ class MediaGridModel(QAbstractListModel):
             return item.has_cached_image
         if role == int(MediaRole.SOURCE_URL):
             return item.source_url
+        if role == int(MediaRole.CREDIT_LINE):
+            return item.credit_line
+        if role == int(MediaRole.FACTS):
+            return item.facts
         if role == int(MediaRole.THUMBNAIL):
             key = self._thumbnail_keys.get(item.key)
             if key is not None and self._thumbnail_cache is not None:
@@ -171,6 +183,8 @@ class MediaGridModel(QAbstractListModel):
                 int(MediaRole.IMAGE_STATE): b"imageState",
                 int(MediaRole.HAS_CACHED_IMAGE): b"hasCachedImage",
                 int(MediaRole.SOURCE_URL): b"sourceUrl",
+            int(MediaRole.CREDIT_LINE): b"creditLine",
+            int(MediaRole.FACTS): b"facts",
             }
         )
         return names
@@ -350,12 +364,12 @@ class MediaFilterProxyModel(QSortFilterProxyModel):
 
 
 class MediaCardDelegate(QStyledItemDelegate):
-    GRID_SIZE = QSize(200, 248)
-    CARD_SIZE = QSize(184, 232)
-    ARTWORK_SIZE = 156
+    GRID_SIZE = QSize(200, 264)
+    ARTWORK_SIZE = 212
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
-        return QSize(self.GRID_SIZE)
+        view = self.parent()
+        return view.gridSize() if isinstance(view, QListView) else QSize(self.GRID_SIZE)
 
     @staticmethod
     def _elided(painter: QPainter, text: str, width: int) -> str:
@@ -369,36 +383,24 @@ class MediaCardDelegate(QStyledItemDelegate):
             | QPainter.RenderHint.SmoothPixmapTransform
         )
         cell = QRectF(option.rect)
-        card = QRectF(
-            cell.x() + (cell.width() - self.CARD_SIZE.width()) / 2,
-            cell.y() + (cell.height() - self.CARD_SIZE.height()) / 2,
-            self.CARD_SIZE.width(),
-            self.CARD_SIZE.height(),
-        )
+        card = cell.adjusted(2, 2, -2, -4)
+        edge = min(self.ARTWORK_SIZE, card.width() - 16, card.height() - 78)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         focused = bool(option.state & QStyle.StateFlag.State_HasFocus)
-        background = COLORS["selection"] if selected else (
-            COLORS["hover_surface"] if hovered else COLORS["card_surface"]
-        )
-        border = COLORS["focus_ring"] if focused else (
-            COLORS["strong_border"] if selected or hovered else COLORS["border"]
-        )
-        painter.setPen(QPen(QColor(border), 2 if focused else 1))
-        painter.setBrush(QColor(background))
-        painter.drawRoundedRect(card, RADII["card"], RADII["card"])
-
-        artwork = QRectF(card.x() + 14, card.y() + 14, self.ARTWORK_SIZE, self.ARTWORK_SIZE)
+        if selected or hovered or focused:
+            painter.setPen(QPen(QColor(COLORS["focus_ring"]), 1.5) if focused else Qt.NoPen)
+            painter.setBrush(QColor(CURRENT if selected else HOVER))
+            painter.drawRoundedRect(card, 12, 12)
+        artwork = QRectF(card.center().x() - edge / 2, card.y() + 8, edge, edge)
+        title = str(index.data(int(MediaRole.TITLE)) or "")
         kind = MediaKind(index.data(int(MediaRole.KIND)) or MediaKind.ALBUM.value)
         artwork_path = QPainterPath()
         if kind == MediaKind.ARTIST:
             artwork_path.addEllipse(artwork)
         else:
             artwork_path.addRoundedRect(artwork, RADII["artwork"], RADII["artwork"])
-        painter.setPen(QPen(QColor(COLORS["border"]), 1))
-        painter.setBrush(QColor(COLORS["subtle_surface"]))
-        painter.drawPath(artwork_path)
-
+        painter.setPen(Qt.NoPen)
         thumbnail = index.data(int(MediaRole.THUMBNAIL))
         if isinstance(thumbnail, QPixmap) and not thumbnail.isNull():
             painter.save()
@@ -406,50 +408,24 @@ class MediaCardDelegate(QStyledItemDelegate):
             painter.drawPixmap(artwork, thumbnail, QRectF(thumbnail.rect()))
             painter.restore()
         else:
-            dpr = option.widget.devicePixelRatioF() if option.widget is not None else 1.0
-            icon_name = "artist-unknown" if kind == MediaKind.ARTIST else "albums"
-            icon_size = 70 if kind == MediaKind.ARTIST else 44
-            placeholder = render_icon_pixmap(icon_name, icon_size, COLORS["text_muted"], dpr=dpr)
-            logical = placeholder.deviceIndependentSize()
-            target = QRectF(
-                artwork.center().x() - logical.width() / 2,
-                artwork.center().y() - logical.height() / 2,
-                logical.width(),
-                logical.height(),
-            )
-            painter.drawPixmap(target, placeholder, QRectF(placeholder.rect()))
+            paint_placeholder(painter, artwork, title, portrait=kind == MediaKind.ARTIST)
 
-        if index.data(int(MediaRole.IMAGE_STATE)) == MediaImageState.LOADING.value:
-            marker = QRectF(artwork.right() - 22, artwork.top() + 8, 12, 12)
-            painter.setBrush(QColor(COLORS["accent"]))
-            painter.setPen(QPen(QColor(COLORS["app_background"]), 2))
-            painter.drawEllipse(marker)
-
-        title = str(index.data(int(MediaRole.TITLE)) or "")
-        subtitle = str(index.data(int(MediaRole.SUBTITLE)) or "")
-        text_left = card.x() + 14
-        text_width = int(card.width() - 28)
-        title_rect = QRectF(text_left, artwork.bottom() + 9, text_width, 20)
-        subtitle_rect = QRectF(text_left, title_rect.bottom() + 2, text_width, 18)
+        detail = index.data(int(MediaRole.CREDIT_LINE)) or index.data(int(MediaRole.SUBTITLE)) or ""
+        facts = index.data(int(MediaRole.FACTS)) or ""
         font = painter.font()
-        font.setPixelSize(int(TYPOGRAPHY["body_size"]))
-        font.setWeight(QFont.Weight.DemiBold)
-        painter.setFont(font)
-        painter.setPen(QColor(COLORS["text_primary"]))
-        painter.drawText(
-            title_rect,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            self._elided(painter, title, text_width),
-        )
-        font.setPixelSize(int(TYPOGRAPHY["metadata_size"]))
-        font.setWeight(QFont.Weight.Normal)
-        painter.setFont(font)
-        painter.setPen(QColor(COLORS["text_muted"]))
-        painter.drawText(
-            subtitle_rect,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            self._elided(painter, subtitle, text_width),
-        )
+        align = Qt.AlignHCenter if kind == MediaKind.ARTIST else Qt.AlignLeft
+        for offset, size, label in ((8, 15, title), (29, 13, detail), (47, 12, facts)):
+            if not label:
+                continue
+            font.setPixelSize(size)
+            font.setWeight(QFont.DemiBold if offset == 8 else QFont.Normal)
+            painter.setFont(font)
+            painter.setPen(QColor(INK if offset == 8 else SECONDARY))
+            painter.drawText(
+                QRectF(artwork.left(), artwork.bottom() + offset, edge, 19),
+                align | Qt.AlignVCenter | Qt.TextSingleLine,
+                self._elided(painter, label, int(edge)),
+            )
         painter.restore()
 
 
@@ -475,7 +451,7 @@ class MediaGridView(QListView):
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setSpacing(0)
@@ -537,6 +513,7 @@ class MediaGridView(QListView):
         self._state_title = str(title)
         self._state_description = str(description)
         self._state_icon = str(icon_name)
+        self.setAccessibleDescription(" ".join(filter(None, (title, description))))
         self.viewport().update()
 
     def view_state(self) -> MediaGridState:
@@ -583,11 +560,15 @@ class MediaGridView(QListView):
         return str(key) if key is not None else None
 
     def _open_index(self, index: QModelIndex) -> None:
+        if self._state != MediaGridState.CONTENT:
+            return
         key = self._key_for_index(index)
         if key:
             self.item_opened.emit(key)
 
     def _context_index(self, position: QPoint) -> None:
+        if self._state != MediaGridState.CONTENT:
+            return
         index = self.indexAt(position)
         key = self._key_for_index(index)
         if not key:
@@ -596,6 +577,14 @@ class MediaGridView(QListView):
         self.item_context_requested.emit(key, self.viewport().mapToGlobal(position))
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if self._state != MediaGridState.CONTENT:
+            super().keyPressEvent(event)
+            return
+        if event.key() == Qt.Key_Menu or (event.key() == Qt.Key_F10 and event.modifiers() == Qt.ShiftModifier):
+            if self.currentIndex().isValid():
+                self._context_index(self.visualRect(self.currentIndex()).center())
+                event.accept()
+            return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
             key = self._key_for_index(self.currentIndex())
             if key:
@@ -617,6 +606,15 @@ class MediaGridView(QListView):
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)
+        width = self.viewport().width()
+        # Keep a full last column without generating one bitmap per resize:
+        # request at the maximum art size, paint smaller from the same cache.
+        if width > 200:
+            columns = max(2, round(width / 200))
+            cell = width // columns
+            size = QSize(cell, min(MediaCardDelegate.ARTWORK_SIZE, cell - 20) + 84)
+            if self.gridSize() != size:
+                self.setGridSize(size)
         self.schedule_visible_items()
 
     def scrollContentsBy(self, dx: int, dy: int) -> None:  # noqa: N802
@@ -633,7 +631,7 @@ class MediaGridView(QListView):
             return
         painter = QPainter(self.viewport())
         painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
-        painter.fillRect(self.viewport().rect(), QColor(COLORS["card_surface"]))
+        painter.fillRect(self.viewport().rect(), QColor("#1E1C1E"))
         center = QRectF(self.viewport().rect()).center()
         icon = render_icon_pixmap(self._state_icon, 42, COLORS["text_muted"], self.devicePixelRatioF())
         logical = icon.deviceIndependentSize()

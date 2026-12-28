@@ -65,7 +65,13 @@ def test_model_literal_unicode_roles_no_private_path_or_extra_columns():
         "year": 2024, "path": r"C:\private-folder\secret-title.mp3",
         "cover_path": r"C:\private-art\cover.jpg",
     }])
-    assert model.columnCount() == 4
+    assert model.columnCount() == 6
+    assert tuple(model.headerData(i, Qt.Horizontal) for i in range(6)) == (
+        "Title", "Artist", "Album", "Year", "Liked", "Duration",
+    )
+    assert model.index(0, 4).data() == "Not liked"
+    assert model.index(0, 5).data() == "—"
+    assert all("private" not in str(model.index(0, i).data()) for i in range(6))
     index = model.index(0, 0)
     assert index.data() == title
     assert index.data(Qt.ItemDataRole.ToolTipRole) == title

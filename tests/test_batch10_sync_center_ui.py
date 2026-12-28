@@ -63,9 +63,29 @@ def test_source_detail_shows_bound_named_download_folder(qapp):
     value = _source(1)
     value["download_folder"] = "Home Trip"
     widget.set_source_detail(value)
-    assert widget.detail_folder.text() == "Stable Download Folder: Home Trip"
-    assert value["storage_key"] not in widget.detail_folder.text()
+    assert widget.detail_folder.fullText() == "Stable Download Folder: Home Trip"
+    assert value["storage_key"] not in widget.detail_folder.fullText()
     widget.close()
+
+
+def test_long_source_details_elide_only_for_display(qapp):
+    source = _source(2, destination_kind="playlist", destination_playlist_name="Local " + "A" * 220)
+    source["download_folder"] = "Named " + "W" * 240
+    source["label"] = "<b>Literal title</b>"
+    widget = SyncCenterWidget()
+    widget.set_sources([source])
+    widget.set_source_detail(source)
+    widget.resize(880, 640)
+    widget.show()
+    qapp.processEvents()
+    try:
+        assert widget.detail_folder.fullText() == "Stable Download Folder: " + source["download_folder"]
+        assert widget.detail_folder.accessibleName() == widget.detail_folder.fullText()
+        assert widget.detail_folder.text() != widget.detail_folder.fullText()
+        assert source["download_folder"] in widget.detail_folder.toolTip()
+        assert "&lt;b&gt;Literal title&lt;/b&gt;" in widget.source_list.item(0).toolTip()
+    finally:
+        widget.close()
 
 
 def _three_sources() -> list[dict[str, object]]:
@@ -137,8 +157,8 @@ def test_sync_center_empty_and_three_source_states_are_lightweight(qapp) -> None
         for row in range(widget.source_list.count())
     )
     assert widget.detail_name.text() == "Synthetic Source 2"
-    assert "Managed Synthetic Mix" in widget.detail_destination.text()
-    assert "playlist title" in widget.detail_folder.text()
+    assert "Managed Synthetic Mix" in widget.detail_destination.fullText()
+    assert "playlist title" in widget.detail_folder.fullText()
     assert "Synthetic unavailable item" in widget.failure_history.item(0).text()
     assert widget.summary_cards["enabled_sources"].value_label.text() == "2"
     assert widget.summary_cards["failed_items"].value_label.text() == "3"
