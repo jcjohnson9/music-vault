@@ -17,6 +17,7 @@ from music_vault.core.library_browser import (
     query_album_tracks, query_artist_track_sections, normalize_identity,
 )
 from music_vault.core.navigation import NavigationHistory, Route, ViewState
+from music_vault.core.playback_state import is_track_file
 from music_vault.core.queue_editor import preview_continuation
 from music_vault.core.quick_search import LocalSearchIndex, SearchEntity
 from music_vault.ui.queue_panel import QueuePanel, QueueTrackLabel
@@ -143,7 +144,7 @@ class ListeningController(QObject):
             if row:
                 labels[track_id] = QueueTrackLabel(
                     row["title"] or Path(row["path"]).stem,
-                    row["artist"] or "", Path(row["path"]).is_file(),
+                    row["artist"] or "", is_track_file(row["path"]),
                 )
         current = labels.get(host.current_track_id)
         self.panel.set_snapshot(

@@ -79,6 +79,23 @@ Existing legacy folders are not moved by sync; relocating them requires an
 explicit backed-up path update. Showing a folder never moves files, edits
 metadata, or starts playback.
 
+Sync Center → **Files** shows where the library copy actually lives, even if
+another source downloaded it first. Double-click a row or press Enter to open
+its folder. Results separate unavailable entries from download and import
+problems. Check **Failures** before retrying with **Sync Selected**.
+
+Use **Review Missing Files** in the library menu or Settings to rescan, locate
+a moved file, or hide a missing track from Tracks, Recently Added and Downloaded.
+Hiding is reversible in the same dialog. It preserves the track and its playlist,
+source, queue and listening history. Reconnect an offline folder before making
+changes. Locate only the original recording: format, size, duration and source
+checks where available do not prove two files contain identical audio.
+
+The speaker button and Party Mode's **M** control the same session mute. Moving
+the volume slider changes gain without overriding mute. Repeat All skips
+unavailable tracks across the wrap point, and consecutive decode failures stop
+instead of cycling through an unplayable library indefinitely.
+
 Windows taskbar Previous / Play-Pause / Next and the Windows media surface use
 the same player and captured queue context. Native Play/Pause never starts an
 unselected track from an empty player. Canonical Now Playing metadata and bounded

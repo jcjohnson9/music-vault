@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QEvent, QModelIndex, QObject, QRect, QSize, Qt, QThread, Signal
@@ -58,7 +60,7 @@ SUMMARY_FIELDS = (
     ("failed_sources", "Failed Sources"),
     ("downloaded", "Downloaded"),
     ("existing", "Existing"),
-    ("failed_items", "Failed Items"),
+    ("failed_items", "Unresolved"),
 )
 
 QUALITY_PROFILE_LABELS = {
@@ -128,6 +130,47 @@ def _friendly_status(value: object) -> str:
         "stopped": "Stopped after current",
         "cancelled": "Stopped after current",
     }.get(normalized, normalized.replace("_", " ").title() or "Not synced")
+
+
+ISSUE_LABELS = {
+    "download": "could not download",
+    "unavailable": "unavailable",
+    "quality": "failed quality checks",
+    "import": "could not import",
+    "sync": "source errors",
+}
+
+
+def sync_outcome_summary(result: object) -> str:
+    """Only this batch's evidence belongs in its completion message."""
+    outcomes = _value(result, "source_outcomes", default=())
+    errors = Counter(
+        _value(failure, "error_category", default="unknown")
+        for source in outcomes for failure in _value(source, "failures", default=())
+    )
+    details = [f"{_integer(_value(result, 'total_imported'))} added or refreshed"]
+    for key, label in ISSUE_LABELS.items():
+        if errors[key]:
+            details.append(f"{errors[key]} {label}")
+    other = max(0, _integer(_value(result, "total_failed_items")) - sum(errors[k] for k in ISSUE_LABELS))
+    if other:
+        details.append(f"{other} other issues")
+    deferred = sum(_integer(_value(source, "acquisition_deferred_count")) for source in outcomes)
+    if deferred:
+        details.append(f"{deferred} deferred")
+    lines = [_friendly_status(_value(result, "status", default="failed")), " · ".join(details)]
+    downloaded = _integer(_value(result, "total_downloaded"))
+    existing = _integer(_value(result, "total_existing"))
+    lines.append(f"{downloaded} downloaded · {existing} existing files found")
+    if _value(result, "stopped_after_current"):
+        lines.append("Stopped after the current source. Remaining sources were not started.")
+    if errors or other or deferred:
+        lines.append("See Failures for details. Use Sync Selected to retry available items.")
+    if errors["unavailable"]:
+        lines.append("Private or removed entries are skipped until they become available.")
+    if deferred:
+        lines.append("Check acquisition health before retrying deferred items.")
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -338,7 +381,7 @@ class SyncSourceItemDelegate(QStyledItemDelegate):
 
         metrics = (
             f"{view.downloaded_count} downloaded  •  {view.imported_count} imported  •  "
-            f"{view.unresolved_failure_count or view.failed_count} unresolved"
+            f"{view.unresolved_failure_count} unresolved"
         )
         painter.setPen(QColor(COLORS["text_muted"] if view.enabled else COLORS["disabled_text"]))
         metrics = QFontMetrics(option.font).elidedText(
@@ -394,6 +437,7 @@ class SyncCenterWidget(QWidget):
     stop_after_current_requested = Signal()
     clear_activity_requested = Signal()
     clear_source_failures_requested = Signal(int)
+    reveal_track_requested = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -628,6 +672,7 @@ class SyncCenterWidget(QWidget):
         layout.addLayout(metrics)
 
         self.detail_error = QLabel("No current source error.")
+        self.detail_error.setTextFormat(Qt.TextFormat.PlainText)
         self.detail_error.setObjectName("SyncSourceError")
         self.detail_error.setWordWrap(True)
         layout.addWidget(self.detail_error)
@@ -640,6 +685,10 @@ class SyncCenterWidget(QWidget):
         self.failure_history = QListWidget()
         self.failure_history.setObjectName("SyncFailureList")
         self.failure_history.setAccessibleName("Source-specific unresolved failures")
+        self.linked_files = QListWidget()
+        self.linked_files.setAccessibleName("Linked library files. Press Enter to show in folder.")
+        self.linked_files.setToolTip("Double-click or press Enter to show the file's folder.")
+        self.linked_files.itemActivated.connect(self._reveal_linked_file)
         self.source_activity = QTextEdit()
         self.source_activity.setObjectName("SyncLog")
         self.source_activity.setReadOnly(True)
@@ -648,6 +697,7 @@ class SyncCenterWidget(QWidget):
         self.detail_tabs.addTab(self.run_history, "Recent Runs")
         self.detail_tabs.addTab(self.failure_history, "Failures")
         self.detail_tabs.addTab(self.source_activity, "Activity")
+        self.detail_tabs.addTab(self.linked_files, "Files")
         layout.addWidget(self.detail_tabs, 1)
         detail_actions = QHBoxLayout()
         self.clear_source_failures_button = self._button(
@@ -662,6 +712,11 @@ class SyncCenterWidget(QWidget):
         detail_actions.addStretch(1)
         layout.addLayout(detail_actions)
         return panel
+
+    def _reveal_linked_file(self, item: QListWidgetItem) -> None:
+        track_id = item.data(Qt.ItemDataRole.UserRole)
+        if track_id is not None:
+            self.reveal_track_requested.emit(int(track_id))
 
     def set_sources(self, sources: Iterable[object]) -> None:
         views = sorted(
@@ -734,7 +789,9 @@ class SyncCenterWidget(QWidget):
         runs: Sequence[object] = (),
         failures: Sequence[object] = (),
         activity: Sequence[str] | str = (),
+        linked_files: Sequence[object] = (),
     ) -> None:
+        self.linked_files.clear()
         if source is None:
             self.detail_stack.setCurrentWidget(self.empty_state)
             return
@@ -762,7 +819,7 @@ class SyncCenterWidget(QWidget):
             "downloaded": view.downloaded_count,
             "imported": view.imported_count,
             "existing": view.existing_count,
-            "failed": view.unresolved_failure_count or view.failed_count,
+            "failed": view.unresolved_failure_count,
         }
         for name, value in values.items():
             self.detail_metric_labels[name].setText(str(value))
@@ -786,12 +843,28 @@ class SyncCenterWidget(QWidget):
             self.run_history.addItem("No synchronization runs recorded for this source.")
 
         self.failure_history.clear()
-        for failure in failures[:50]:
+        for failure in failures:
             title = str(_value(failure, "title", default="Unavailable source item") or "Unavailable source item")
             reason = str(_value(failure, "reason", "last_error", default="Needs attention") or "Needs attention")
-            self.failure_history.addItem(f"{title}\n{reason}")
+            category = ISSUE_LABELS.get(_value(failure, "error_category"), "needs review")
+            attempts = _integer(_value(failure, "attempt_count"))
+            last = _value(failure, "last_attempt_at")
+            detail = f" · {_format_timestamp(last)}" if last else ""
+            if attempts > 1:
+                detail += f" · {attempts} attempts"
+            self.failure_history.addItem(f"{title} — {category}{detail}\n{reason}")
         if self.failure_history.count() == 0:
             self.failure_history.addItem("No unresolved failures for this source.")
+
+        for track in linked_files:
+            path = Path(_value(track, "path"))
+            title = _value(track, "title") or path.stem
+            item = QListWidgetItem(f"{title}\n{path.parent}")
+            item.setData(Qt.ItemDataRole.UserRole, int(_value(track, "id")))
+            item.setToolTip("Show in Folder · Double-click or press Enter")
+            self.linked_files.addItem(item)
+        if not linked_files:
+            self.linked_files.addItem("No library tracks linked to this source yet.")
 
         if isinstance(activity, str):
             activity_text = activity
@@ -845,7 +918,12 @@ class SyncCenterWidget(QWidget):
     def append_activity(self, message: object) -> None:
         text = str(message or "").strip()
         if text:
-            self.activity_log.append(text)
+            cursor = self.activity_log.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            if not self.activity_log.document().isEmpty():
+                cursor.insertBlock()
+            cursor.insertText(text)
+            self.activity_log.setTextCursor(cursor)
 
     def apply_review_state(
         self,
@@ -1617,10 +1695,12 @@ class SyncCenterController(QObject):
                     if callable(legacy_failure_reader)
                     else ()
                 )
+            read_files = getattr(self.source_service, "linked_track_locations", None)
             self.widget.set_source_detail(
                 view,
                 runs=runs,
                 failures=failures,
+                linked_files=read_files(source_id) if read_files else (),
                 activity=self._activity_by_source.get(source_id, ()),
             )
         except Exception:
@@ -1889,6 +1969,7 @@ class SyncCenterController(QObject):
     def _completed(self, result: object) -> None:
         status = str(_value(result, "status", default="failed"))
         self.widget.set_batch_state(status, progress=100, message=_friendly_status(status))
+        self.widget.append_activity(sync_outcome_summary(result))
         self.refresh()
         self.sync_finished.emit(result)
 

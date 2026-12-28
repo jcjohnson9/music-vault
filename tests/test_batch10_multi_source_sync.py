@@ -231,7 +231,7 @@ def test_sequential_sync_reuses_cross_source_identity_and_keeps_occurrences(tmp_
 
 
 def test_named_folders_survive_alternating_and_multiple_source_sync(tmp_path):
-    db, service, sources, playlists, _ = _fixture(tmp_path)
+    db, service, sources, playlists, manual = _fixture(tmp_path)
     a, b, _ = sources
     snapshots = {
         a.id: PlaylistSnapshot.completed(a.external_id, "Home Trip", [_item("a1", "A", 0)]),
@@ -262,6 +262,141 @@ def test_named_folders_survive_alternating_and_multiple_source_sync(tmp_path):
     shared = db.canonical_track_id("youtube", VIDEOS["A"])
     assert all(shared in [row["id"] for row in db.get_playlist_tracks(pid)] for pid in playlists)
     assert not (root / "sources").exists()
+    previous_b = [row["id"] for row in db.get_playlist_tracks(playlists[1])]
+    snapshots[a.id] = PlaylistSnapshot.completed(a.external_id, "Home Trip", [])
+    emptied = orchestrator.sync_selected([a.id])
+    assert emptied.status == "complete" and emptied.total_removed_occurrences == 2
+    assert [row["id"] for row in db.get_playlist_tracks(playlists[0])] == [manual]
+    assert [row["id"] for row in db.get_playlist_tracks(playlists[1])] == previous_b
+    assert all(path.is_file() for path in paths.values())
+    db.close()
+
+
+def test_unusable_source_folder_isolated_to_one_result(tmp_path, monkeypatch):
+    from music_vault.core.source_download_folders import SourceDownloadFolders
+
+    db, service, (a, b, _), playlists, _ = _fixture(tmp_path)
+    snapshots = {
+        a.id: PlaylistSnapshot.completed(a.external_id, "First", [_item("a1", "A", 0)]),
+        b.id: PlaylistSnapshot.completed(b.external_id, "Second", [_item("b1", "B", 0)]),
+    }
+    calls = []
+    orchestrator = MultiSourceSyncOrchestrator(
+        db, tmp_path / "downloads", archive_file=tmp_path / "archive.txt",
+        source_service=service, importer=_import,
+        syncer_factory=lambda config, report: SyntheticSyncer(config, report, snapshots, calls),
+    )
+    assert orchestrator.sync_selected([a.id]).status == "complete"
+    previous = [row["id"] for row in db.get_playlist_tracks(playlists[0])]
+    get = SourceDownloadFolders.get
+
+    def inaccessible(folders, source):
+        if source.id == a.id:
+            raise PermissionError("synthetic-private-location")
+        return get(folders, source)
+
+    monkeypatch.setattr(SourceDownloadFolders, "get", inaccessible)
+    snapshots[a.id] = PlaylistSnapshot.completed(a.external_id, "First", [])
+    result = orchestrator.sync_selected([a.id, b.id])
+    assert [outcome.status for outcome in result.source_outcomes] == ["failed", "complete"]
+    assert result.total_removed_occurrences == 0
+    assert "synthetic-private-location" not in str(result)
+    assert "folder" in service.get(a.id).last_error
+    assert [row["id"] for row in db.get_playlist_tracks(playlists[0])] == previous
+    assert db.canonical_track_id("youtube", VIDEOS["B"])
+    db.close()
+
+
+@pytest.mark.parametrize("fault", [
+    "missing_snapshot", "wrong_snapshot", "wrong_source", "missing_playlist",
+    "failed_complete", "incomplete", "error", "truncated", "duplicate",
+    "unrelated_import", "unrelated_success", "mislabeled_file", "outside_root",
+])
+def test_inconsistent_provider_cannot_import_or_replace_memberships(tmp_path, fault):
+    db, service, (source, other, _), playlists, _ = _fixture(tmp_path)
+    original = PlaylistSnapshot.completed(source.external_id, "First", [_item("a1", "A", 0)])
+    orchestrator = MultiSourceSyncOrchestrator(
+        db, tmp_path / "downloads", archive_file=tmp_path / "archive.txt",
+        source_service=service, importer=_import,
+        syncer_factory=lambda config, report: SyntheticSyncer(config, report, {source.id: original}, []),
+    )
+    assert orchestrator.sync_selected([source.id]).status == "complete"
+    before = [row["id"] for row in db.get_playlist_tracks(playlists[0])]
+    rows = "SELECT * FROM sync_source_items ORDER BY id"
+    before_items = db.conn.execute(rows).fetchall()
+    empty = PlaylistSnapshot.completed(source.external_id, "First", [])
+    result = SyncResult("complete", source.external_id, "First", saved_source_id=source.id, snapshot=empty)
+    if fault == "missing_snapshot":
+        result.snapshot = None
+    elif fault == "wrong_snapshot":
+        result.snapshot = replace(empty, playlist_id=other.external_id)
+    elif fault == "wrong_source":
+        result.saved_source_id = other.id
+    elif fault == "missing_playlist":
+        result.playlist_id = None
+    elif fault == "failed_complete":
+        result.status = "failed"
+    elif fault == "incomplete":
+        result.snapshot = replace(empty, complete=False)
+    elif fault == "error":
+        result.snapshot = replace(empty, error="failed")
+    elif fault == "truncated":
+        result.visible_item_count = 1
+    elif fault == "duplicate":
+        result.snapshot = replace(empty, items=(_item("dup", "A", 0), _item("dup", "B", 1)))
+        result.visible_item_count = 2
+    elif fault == "unrelated_import":
+        result.import_items = [SyncImportItem(str(tmp_path / "unrelated.mp3"), VIDEOS["B"])]
+    elif fault == "unrelated_success":
+        result.successful_video_ids.add(VIDEOS["B"])
+    elif fault in {"mislabeled_file", "outside_root"}:
+        result.snapshot = original
+        result.visible_item_count = 1
+        result.successful_video_ids.add(VIDEOS["A"])
+        folder = tmp_path if fault == "outside_root" else tmp_path / "downloads"
+        video = VIDEOS["A"] if fault == "outside_root" else VIDEOS["B"]
+        path = folder / f"Unrelated [{video}].mp3"
+        path.write_bytes(b"unrelated")
+        result.import_items = [SyncImportItem(str(path), VIDEOS["A"], source_item_ids=("a1",))]
+
+    class Factory:
+        def __init__(self, *_args):
+            pass
+
+        def sync(self):
+            return result
+
+    orchestrator.syncer_factory = Factory
+    orchestrator.importer = lambda *args: pytest.fail("invalid snapshot must not import")
+    outcome = orchestrator.sync_selected([source.id]).source_outcomes[0]
+    assert outcome.status == "failed"
+    assert not outcome.snapshot.complete and not outcome.removed_occurrence_count
+    assert db.conn.execute(rows).fetchall() == before_items
+    assert [row["id"] for row in db.get_playlist_tracks(playlists[0])] == before
+    db.close()
+
+
+def test_available_copy_does_not_resolve_current_unavailable_occurrence(tmp_path):
+    db, service, (source, _, _), _, _ = _fixture(tmp_path)
+    snapshots = {
+        source.id: PlaylistSnapshot.completed(source.external_id, "First", [
+            _item("hidden", "A", 0, unavailable=True),
+            _item("available", "A", 1),
+        ])
+    }
+    orchestrator = MultiSourceSyncOrchestrator(
+        db, tmp_path / "downloads", archive_file=tmp_path / "archive.txt",
+        source_service=service, importer=_import,
+        syncer_factory=lambda config, report: SyntheticSyncer(config, report, snapshots, []),
+    )
+    outcome = orchestrator.sync_selected([source.id]).source_outcomes[0]
+    assert outcome.status == "complete_with_issues" and outcome.imported_count == 1
+    assert len(db.list_sync_failures("unresolved", sync_source_id=source.id)) == 1
+    snapshots[source.id] = PlaylistSnapshot.completed(
+        source.external_id, "First", [_item("available", "A", 0)]
+    )
+    assert orchestrator.sync_selected([source.id]).status == "complete"
+    assert not db.list_sync_failures("unresolved", sync_source_id=source.id)
     db.close()
 
 

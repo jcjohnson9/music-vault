@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (
 
 from music_vault.core.audio_analysis import AudioAnalyzer, AudioFeatures
 from music_vault.lyrics.models import TrackLyricsIdentity
-from music_vault.ui.components import ElidedLabel, IconButton
+from music_vault.ui.components import ElidedLabel, IconButton, VolumeButton
 from music_vault.ui.icons import render_icon_pixmap, ui_icon
 from music_vault.ui.party_lyrics import (
     LYRICS_CONSENT_VERSION,
@@ -268,13 +268,15 @@ class PartyModeWindow(QMainWindow):
         self._audio_reactivity_available = False
         self._last_audio_feature_at = 0.0
         self._latest_audio_features: AudioFeatures | None = None
-        self._last_nonzero_volume = int(getattr(host, "volume_percent", 70) or 70)
         self._palette_extractor = PaletteExtractor()
         self._palette = DEFAULT_PARTY_PALETTE
         self._palette_from = self._palette
         self._palette_to = self._palette
         self._palette_started_at = 0.0
         self._build_ui()
+        mute_signal = getattr(getattr(host, "audio_output", None), "mutedChanged", None)
+        if mute_signal is not None:
+            mute_signal.connect(self._refresh_volume)
         self.lyrics_controller = PartyLyricsController(
             self.lyrics_panel,
             parent=self,
@@ -474,8 +476,8 @@ class PartyModeWindow(QMainWindow):
         mode_row.addWidget(self.queue_label)
         modes.addLayout(mode_row)
         volume_row = QHBoxLayout()
-        self.volume_label = QLabel()
-        self.volume_label.setPixmap(render_icon_pixmap("volume", 18, COLORS["text_primary"]))
+        self.volume_label = VolumeButton(party=True)
+        self.volume_label.clicked.connect(self.toggle_mute)
         self.volume_slider = QSlider(Qt.Orientation.Horizontal)
         self.volume_slider.setObjectName("PartyVolume")
         self.volume_slider.setAccessibleName("Party Mode playback volume")
@@ -966,7 +968,15 @@ class PartyModeWindow(QMainWindow):
             self._set_position(player.position())
             self._set_duration(player.duration())
             self._set_playback_state(player.playbackState())
+        self._refresh_volume()
+
+    def _refresh_volume(self) -> None:
+        host = self._host()
+        if host is None:
+            return
         volume = max(0, min(100, int(getattr(host, "volume_percent", 0))))
+        output = getattr(host, "audio_output", None)
+        self.volume_label.show_state(volume, bool(output and output.isMuted()))
         with QSignalBlocker(self.volume_slider):
             self.volume_slider.setValue(volume)
 
@@ -1173,17 +1183,16 @@ class PartyModeWindow(QMainWindow):
         slider = getattr(host, "volume_slider", None) if host is not None else None
         if slider is not None:
             slider.setValue(max(0, min(100, int(value))))
+            self._refresh_volume()
 
     def toggle_mute(self) -> bool:
         host = self._host()
         output = getattr(host, "audio_output", None) if host is not None else None
         if output is None:
             return False
-        muted = bool(output.isMuted())
-        if not muted:
-            self._last_nonzero_volume = max(1, int(getattr(host, "volume_percent", 70)))
-        output.setMuted(not muted)
-        return not muted
+        output.setMuted(not output.isMuted())
+        self._refresh_volume()
+        return output.isMuted()
 
     def _play_pause(self) -> None:
         host = self._host()

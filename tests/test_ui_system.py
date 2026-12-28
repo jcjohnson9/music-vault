@@ -74,7 +74,7 @@ EXPECTED_OVERFLOW_ACTIONS = [
     "Remove From Playlist",
     "Edit Metadata",
     "Review Library Metadata",
-    "Remove Missing",
+    "Review Missing Files",
     "Refresh Art",
 ]
 
@@ -322,7 +322,7 @@ def test_overflow_button_keeps_exact_actions_and_callbacks(
         ("Remove From Playlist", "remove", True),
         ("Edit Metadata", "metadata", False),
         ("Review Library Metadata", "metadata", False),
-        ("Remove Missing", "warning", True),
+        ("Review Missing Files", "warning", False),
         ("Refresh Art", "refresh", False),
     ):
         overflow.add_action(
@@ -343,7 +343,7 @@ def test_overflow_button_keeps_exact_actions_and_callbacks(
         action.trigger()
     assert triggered == EXPECTED_OVERFLOW_ACTIONS
     assert overflow.action("Remove From Playlist").property("destructive") is True
-    assert overflow.action("Remove Missing").property("destructive") is True
+    assert overflow.action("Review Missing Files").property("destructive") is False
 
 
 def test_empty_state_renders_accessibly_without_exception(source_icon_assets, qapp):

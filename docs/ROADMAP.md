@@ -12,15 +12,21 @@ a label does not imply acceptance has passed or later work has begun.
 
 ## Current V1.1 outcome sequence
 
-1. Restore reliable authorized acquisition and truthful degraded/offline health.
-2. Deliver a listening-first desktop: universal search/actions, preserved
-   navigation, an understandable editable queue and native Windows media controls.
-3. Improve trustworthy metadata/art identity, favorites/history and local
-   genre/style/decade discovery while preserving manual authority and provenance.
-4. Refine premium presentation and Party Mode, with a concrete user taste
-   checkpoint, then measured packaged release-candidate acceptance.
+The desktop reassessment puts reliable sync, recoverable file locations and
+playback controls first, followed by launch responsiveness, cover accuracy,
+the listening workspace, Party Mode, local discovery and integrated release
+checks. Preserve the original audio stream, playlist origins and manual edits
+throughout. The requested companion is **Android**, with **selected playlists
+over home Wi-Fi** and offline playback after the PC disconnects. The desktop
+is the source of truth. Preserve originals, artwork and stable track identity;
+never infer deletion of desktop files from a change on the phone. Pairing
+is explicit and local. No cloud account or Internet-facing listener is required.
 
-Mobile implementation is deferred. Batch 12 was proposed, never implemented;
+Keep the existing search and navigation, editable queue, Windows media controls,
+favorites and history as the foundation. Review the actual moving Party Mode
+alternatives before choosing a final visual direction.
+
+The old Batch 12 export was proposed, never implemented;
 the numbered future sections are advisory history, not an active execution
 sequence. Bulk personal-library corrections, destructive cleanup, new
 authentication and public V1.1 publication require separate bounded approval.
@@ -362,7 +368,8 @@ and incremental reconciliation.
 
 **Non-goals:** No Android application in this batch and no cloud account system.
 
-**Status:** Next on the v1.1.0 development roadmap.
+**Status:** Planned companion contract after desktop work. The first use case
+is selected playlists, not whole-library replication.
 
 ## Batch 13 — Independent Android Music Vault Foundation
 
@@ -375,7 +382,8 @@ and an independently maintainable synchronization boundary.
 **Non-goals:** No embedding of PySide6 code and no requirement that the desktop
 application be running for ordinary mobile playback.
 
-**Status:** Planned post-V1.
+**Status:** Requested alongside the desktop reassessment. Start with an
+explicit local transfer, offline browsing and playback independent of the PC.
 
 ## Batch 14 — Personal Radio Data Model and Program Timeline
 

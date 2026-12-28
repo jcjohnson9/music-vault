@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 
@@ -15,6 +16,14 @@ _CONFIG_SECRET_KEYS = {
     "youtube_api_key",
     "youtube_api_key_value",
 }
+
+
+def is_track_file(path: str | Path | None) -> bool:
+    """Offline shares, malformed paths and directories are not playable tracks."""
+    try:
+        return bool(path) and Path(path).is_file()
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def normalize_volume_percent(

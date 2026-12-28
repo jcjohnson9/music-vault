@@ -523,6 +523,17 @@ class SyncSourceService:
         else:
             update()
 
+    def linked_track_locations(self, source_id: int) -> list[sqlite3.Row]:
+        """Show the actual library copy, even when another source owns its file."""
+        return self.conn.execute(
+            """
+            SELECT t.id, t.title, t.path
+            FROM sync_source_items i JOIN tracks t ON t.id=i.track_id
+            WHERE i.source_id=? AND i.removed_at IS NULL
+            GROUP BY t.id ORDER BY min(i.source_position), t.id
+            """, (int(source_id),)
+        ).fetchall()
+
     def unresolved_failure_count(self, source_id: int | None = None) -> int:
         return int(self.db.unresolved_failure_count(source_id))
 

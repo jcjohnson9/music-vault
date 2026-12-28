@@ -185,9 +185,7 @@ QLabel#StatusLine {{
 }}
 
 QLabel#LogoBadge {{
-    background: {c['accent']};
-    color: {c['accent_ink']};
-    border-radius: 20px;
+    background: transparent;
 }}
 
 QLabel#ManagedSourceBadge,

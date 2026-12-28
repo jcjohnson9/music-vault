@@ -122,9 +122,10 @@ from music_vault.core.library_browser import (
     query_album_tracks,
     query_artist_track_sections,
 )
-from music_vault.core.playback_errors import playback_error_message
+from music_vault.core.playback_errors import PlaybackRecovery, playback_error_message
+from music_vault.core.library_availability import LibraryAvailability
 from music_vault.core.navigation import Route
-from music_vault.core.queue_editor import ManualQueueEditor
+from music_vault.core.queue_editor import ManualQueueEditor, continuation_ids
 from music_vault.ui.track_list import TrackTableView
 from music_vault.ui.listening_controller import ListeningController
 from music_vault.ui.listening_library import ListeningLibraryController
@@ -135,6 +136,7 @@ from music_vault.core.playback_state import (
     DEFAULT_VOLUME_PERCENT,
     build_track_row_map,
     config_for_persistence,
+    is_track_file,
     normalize_volume_percent,
 )
 from music_vault.core.paths import (
@@ -189,6 +191,7 @@ from music_vault.ui.components import (
     ElidedLabel,
     EmptyState,
     IconButton,
+    VolumeButton,
     OverflowActionButton,
     SearchField,
 )
@@ -236,6 +239,7 @@ from music_vault.ui.sync_center import (
     SyncCenterWidget,
     explain_source_managed_removal,
     multi_source_status_payload,
+    sync_outcome_summary,
 )
 from music_vault.ui.theme import COLORS, application_stylesheet, apply_dark_title_bar, repolish
 from music_vault.ui.thumbnail_cache import ThumbnailCache, make_thumbnail_key
@@ -482,7 +486,7 @@ class MusicVaultWindow(QMainWindow):
         self.current_track_id: int | None = None
         self.sync_worker: YouTubeSyncWorker | None = None
         self.is_seeking = False
-        self._handling_media_error = False
+        self._recovery = PlaybackRecovery()
         self.current_view_kind = "library"
         self.current_playlist_id: int | None = None
         self.current_playlist_name = "Library"
@@ -548,8 +552,8 @@ class MusicVaultWindow(QMainWindow):
         self.player.positionChanged.connect(self.on_position_changed)
         self.player.durationChanged.connect(self.on_duration_changed)
         self.player.playbackStateChanged.connect(self.on_playback_state_changed)
-        self.player.mediaStatusChanged.connect(self.on_media_status_changed)
-        self.player.errorOccurred.connect(self.on_media_error)
+        self.player.mediaStatusChanged.connect(self._current_media_status)
+        self.player.errorOccurred.connect(self._current_media_error)
 
         self.party_mode_shortcut = QShortcut(QKeySequence(Qt.Key_F11), self)
         self.party_mode_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
@@ -767,15 +771,11 @@ class MusicVaultWindow(QMainWindow):
     def update_volume_icon(self) -> None:
         if not hasattr(self, "volume_icon"):
             return
-        if self.volume_percent <= 0:
-            icon_name = "volume-muted"
-        elif self.volume_percent < 45:
-            icon_name = "volume-low"
-        else:
-            icon_name = "volume"
-        self.volume_icon.setPixmap(
-            render_icon_pixmap(icon_name, 18, COLORS["text_secondary"])
-        )
+        self.volume_icon.show_state(self.volume_percent, self.audio_output.isMuted())
+
+    def toggle_mute(self) -> bool:
+        self.audio_output.setMuted(not self.audio_output.isMuted())
+        return self.audio_output.isMuted()
 
     def flush_pending_volume_save(self) -> bool:
         if self._pending_volume_percent is None:
@@ -1077,11 +1077,16 @@ class MusicVaultWindow(QMainWindow):
         layout.setSpacing(8)
 
         brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
         logo = QLabel()
         logo.setObjectName("LogoBadge")
-        logo.setFixedSize(42, 42)
+        logo.setFixedSize(56, 56)
         logo.setAlignment(Qt.AlignCenter)
-        logo.setPixmap(render_icon_pixmap("music-note", 24, COLORS["accent_ink"]))
+        logo.setAccessibleName("Music Vault")
+        mark = self.windowIcon().pixmap(logo.size(), self.devicePixelRatioF())
+        if mark.isNull():
+            mark = render_icon_pixmap("music-note", 36, COLORS["accent"])
+        logo.setPixmap(mark)
 
         brand_col = QVBoxLayout()
         brand = QLabel("Music Vault")
@@ -1281,8 +1286,7 @@ class MusicVaultWindow(QMainWindow):
             "Review Library Metadata", "metadata", self.open_metadata_remediation
         )
         self.library_overflow.add_action(
-            "Remove Missing", "warning", self.remove_missing_tracks,
-            destructive=True,
+            "Review Missing Files", "warning", self.remove_missing_tracks,
         )
         self.library_overflow.add_action(
             "Refresh Art", "refresh", self.refresh_artwork
@@ -1527,6 +1531,7 @@ class MusicVaultWindow(QMainWindow):
         page_layout.setContentsMargins(0, 0, 0, 0)
 
         self.sync_center = SyncCenterWidget(page)
+        self.sync_center.reveal_track_requested.connect(self.show_track_in_folder)
         self.sync_center_controller = SyncCenterController(
             self.sync_center,
             self.sync_source_service,
@@ -1667,12 +1672,7 @@ class MusicVaultWindow(QMainWindow):
         self.refresh_settings_status()
         self.write_app_status()
         status = str(getattr(result, "status", "failed"))
-        summary = (
-            f"{status.replace('_', ' ').title()}. "
-            f"Downloaded {int(getattr(result, 'total_downloaded', 0) or 0)}, "
-            f"imported {int(getattr(result, 'total_imported', 0) or 0)}, "
-            f"failed items {int(getattr(result, 'total_failed_items', 0) or 0)}."
-        )
+        summary = sync_outcome_summary(result)
         reused_profiles = getattr(result, "reused_quality_profile_counts", {})
         reused_codecs = getattr(result, "reused_stored_codec_counts", {})
         if isinstance(reused_profiles, dict) and any(reused_profiles.values()):
@@ -1697,9 +1697,10 @@ class MusicVaultWindow(QMainWindow):
                 )
                 if int(count) > 0
             )
-            summary += f" Reused existing representations: {profile_summary}."
+            summary += f"\nAlready in library: {profile_summary}."
             if codec_summary:
-                summary += f" Stored codecs reused: {codec_summary}."
+                summary += f" Stored codecs: {codec_summary}."
+            summary += " See Files for actual folders."
         if status == "complete":
             QMessageBox.information(self, "Source synchronization complete", summary)
         else:
@@ -2182,7 +2183,7 @@ class MusicVaultWindow(QMainWindow):
             object_name="DangerButton",
         )
         open_source_root_btn = self.make_action_button(
-            "Open Source Download Root",
+            "Open Downloads Folder",
             "folder",
             self.open_source_download_root,
         )
@@ -2190,8 +2191,7 @@ class MusicVaultWindow(QMainWindow):
             "Refresh Status", "refresh", self.refresh_settings_status
         )
         clean_btn = self.make_action_button(
-            "Remove Missing Tracks", "warning", self.remove_missing_tracks,
-            object_name="DangerButton",
+            "Review Missing Files", "warning", self.remove_missing_tracks,
         )
 
         maintenance_row.addWidget(open_data_btn)
@@ -2475,10 +2475,9 @@ class MusicVaultWindow(QMainWindow):
         volume_row = QHBoxLayout()
         volume_row.setSpacing(8)
         volume_row.addStretch(1)
-        self.volume_icon = QLabel()
-        self.volume_icon.setObjectName("VolumeIcon")
-        self.volume_icon.setFixedSize(20, 20)
-        self.volume_icon.setAlignment(Qt.AlignCenter)
+        self.volume_icon = VolumeButton(bar)
+        self.volume_icon.clicked.connect(self.toggle_mute)
+        self.audio_output.mutedChanged.connect(self.update_volume_icon)
         self.volume_slider = QSlider(Qt.Horizontal)
         self.volume_slider.setObjectName("VolumeSlider")
         self.volume_slider.setAccessibleName("Playback volume")
@@ -2598,6 +2597,12 @@ class MusicVaultWindow(QMainWindow):
         if tracks is None:
             tracks = self.db.list_tracks()
 
+        hidden = frozenset()
+        if self.current_view_kind in {"library", "recent", "downloaded"}:
+            hidden = LibraryAvailability(self.db).hidden_track_ids()
+            if hidden:
+                tracks = [row for row in tracks if row["id"] not in hidden]
+
         selected_track_id = self.selected_track_id()
 
         self.library_table.set_tracks(tracks)
@@ -2621,6 +2626,11 @@ class MusicVaultWindow(QMainWindow):
                 self.library_empty_state.title_label.setText("This playlist is empty")
                 self.library_empty_state.description_label.setText(
                     "Add a track from Library to begin this playlist."
+                )
+            elif hidden:
+                self.library_empty_state.title_label.setText("No visible tracks here")
+                self.library_empty_state.description_label.setText(
+                    "Use Review Missing Files to restore hidden tracks."
                 )
             else:
                 self.library_empty_state.title_label.setText(
@@ -4206,25 +4216,33 @@ class MusicVaultWindow(QMainWindow):
         if not track:
             return False
 
-        path = Path(track["path"])
-
-        if not path.exists():
+        if not is_track_file(track["path"]):
             if show_missing_warning:
                 QMessageBox.warning(
                     self,
-                    "Missing file",
-                    "This track file no longer exists. Use Settings > Remove Missing Tracks."
+                    "File unavailable",
+                    "Check your drive or use Settings > Review Missing Files to locate this track."
                 )
             return False
 
+        path = Path(track["path"])
         if capture_base_context:
             self.capture_base_playback_context(track_id)
 
+        recovery = getattr(self, "_recovery", None)
+        source = QUrl.fromLocalFile(str(path))
+        if recovery is not None:
+            # setSource can be a no-op for the identical URL. A duplicate
+            # occurrence of an invalid source still deserves its own attempt.
+            if (self.player.mediaStatus() == QMediaPlayer.MediaStatus.InvalidMedia
+                    and self.player.source() == source):
+                self.player.setSource(QUrl())
+            recovery.begin(deliberate=capture_base_context or show_missing_warning)
         history = getattr(self, "listening_history", None)
         if history is not None:
             history.prepare_track(track, context=self.base_playback_context)
         self.update_now_playing_indicator(track_id)
-        self.player.setSource(QUrl.fromLocalFile(str(path)))
+        self.player.setSource(source)
         self.player.play()
 
         artist = track["artist"] or "Unknown Artist"
@@ -4269,6 +4287,8 @@ class MusicVaultWindow(QMainWindow):
 
         if self.player.source().isEmpty():
             self.play_selected()
+        elif getattr(self, "_recovery", None) and self._recovery.rejected:
+            self.play_track_by_id(self.current_track_id, capture_base_context=False)
         else:
             self.player.play()
 
@@ -4295,6 +4315,8 @@ class MusicVaultWindow(QMainWindow):
 
 
     def play_next(self) -> None:
+        if getattr(self, "_recovery", None):
+            self._recovery.begin(deliberate=True)
         history = getattr(self, "listening_history", None)
         with history.intent(reason="next") if history is not None else nullcontext():
             if self.play_next_from_manual_queue():
@@ -4325,25 +4347,8 @@ class MusicVaultWindow(QMainWindow):
 
     def play_next_from_base_context(self) -> bool:
         track_ids = self.base_track_ids()
-
-        if not track_ids:
-            return False
-
         context = self.base_playback_context or {}
-        current_track_id = context.get("current_track_id")
-
-        try:
-            current_index = track_ids.index(current_track_id)
-        except ValueError:
-            current_index = -1
-
-        if current_index + 1 < len(track_ids):
-            candidates = track_ids[current_index + 1:]
-        elif self.repeat_mode == "all":
-            candidates = track_ids
-        else:
-            return False
-
+        candidates = continuation_ids(track_ids, context.get("current_track_id"), self.repeat_mode)
         for track_id in candidates:
             if self.play_base_track_by_id(track_id):
                 return True
@@ -4351,6 +4356,9 @@ class MusicVaultWindow(QMainWindow):
         return False
 
     def play_base_track_by_id(self, track_id: int) -> bool:
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None and track_id in recovery.failed:
+            return False
         history = getattr(self, "listening_history", None)
         with history.intent(origin="base") if history is not None else nullcontext():
             if not self.play_track_by_id(
@@ -4377,12 +4385,9 @@ class MusicVaultWindow(QMainWindow):
             return False
 
         context = self.base_playback_context or {}
-        current_track_id = context.get("current_track_id")
-        choices = [track_id for track_id in track_ids if track_id != current_track_id]
-
-        if not choices:
-            choices = track_ids
-
+        choices = list(continuation_ids(
+            track_ids, context.get("current_track_id"), self.repeat_mode, shuffle=True,
+        ))
         random.shuffle(choices)
 
         for track_id in choices:
@@ -4392,26 +4397,17 @@ class MusicVaultWindow(QMainWindow):
         return False
 
     def play_previous(self) -> None:
+        if getattr(self, "_recovery", None):
+            self._recovery.begin(deliberate=True)
         track_ids = self.base_track_ids()
 
         if not track_ids:
             return
 
         context = self.base_playback_context or {}
-        current_track_id = context.get("current_track_id")
-
-        try:
-            current_index = track_ids.index(current_track_id)
-        except ValueError:
-            current_index = 0
-
-        if current_index > 0:
-            candidates = list(reversed(track_ids[:current_index]))
-        elif self.repeat_mode == "all":
-            candidates = list(reversed(track_ids))
-        else:
-            return
-
+        candidates = continuation_ids(
+            track_ids, context.get("current_track_id"), self.repeat_mode, previous=True,
+        )
         for track_id in candidates:
             history = getattr(self, "listening_history", None)
             with history.intent(reason="previous") if history is not None else nullcontext():
@@ -4566,10 +4562,29 @@ class MusicVaultWindow(QMainWindow):
         self.play_row(random.choice(choices))
 
 
+    def _current_media_status(self, status) -> None:
+        # A signal queued by an old backend must not advance a newer source.
+        if status == self.player.mediaStatus():
+            self.on_media_status_changed(status)
+
+    def _current_media_error(self, error, message: str = "") -> None:
+        if error == self.player.error():
+            self.on_media_error(error, message)
+
     def on_media_status_changed(self, status) -> None:
+        if status == QMediaPlayer.MediaStatus.InvalidMedia:
+            self.on_media_error(QMediaPlayer.Error.FormatError)
+            return
         if status != QMediaPlayer.EndOfMedia:
             return
 
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None:
+            if recovery.rejected:
+                return
+            # A completed song ends the failure chain. Loading/brief playback
+            # alone is not proof that a broken file can finish decoding.
+            recovery.begin(deliberate=True)
         if self.repeat_mode == "one":
             history = getattr(self, "listening_history", None)
             if history is not None:
@@ -4594,26 +4609,38 @@ class MusicVaultWindow(QMainWindow):
             self.play_next_from_base_context()
 
     def on_media_error(self, _error, _error_string: str = "") -> None:
-        if self._handling_media_error:
+        if _error == QMediaPlayer.Error.NoError:
             return
-        self._handling_media_error = True
+        ticket = self._recovery.reject(self.current_track_id)
+        if ticket is None:
+            return
+        failed_source = self.player.source()
         history = getattr(self, "listening_history", None)
         if history is not None:
             history.finish("error")
         track = self.db.get_track(self.current_track_id) if self.current_track_id else None
         title = track["title"] if track else None
         self.statusBar().showMessage(playback_error_message(title), 7000)
-        QTimer.singleShot(0, self.continue_after_media_error)
+        def recover() -> None:
+            if self._recovery.consume(ticket) and self.player.source() == failed_source:
+                self.continue_after_media_error()
+
+        QTimer.singleShot(0, self, recover)
 
     def continue_after_media_error(self) -> None:
         """Skip an unplayable item without changing queue/base-context ordering."""
-        self._handling_media_error = False
         if self.play_next_from_manual_queue():
             return
         if self.shuffle_enabled:
-            self.play_random_from_base_context()
+            if self.play_random_from_base_context():
+                return
         elif self.autoplay_enabled or self.repeat_mode == "all":
-            self.play_next_from_base_context()
+            if self.play_next_from_base_context():
+                return
+        self.statusBar().showMessage(
+            "Playback stopped. No playable next track. Choose another track or retry.", 9000
+        )
+        self.write_app_status()
 
 
     def toggle_autoplay(self) -> None:
@@ -4850,31 +4877,27 @@ class MusicVaultWindow(QMainWindow):
 
 
     def remove_missing_tracks(self) -> None:
-        rows = self.db.conn.execute("SELECT id, path FROM tracks").fetchall()
-        missing = [(row["id"],) for row in rows if not Path(row["path"]).exists()]
+        """Review unavailable files without deleting tracks or playlist origins."""
+        from music_vault.ui.availability import LibraryAvailabilityDialog
 
-        if not missing:
-            QMessageBox.information(self, "Library clean", "No missing tracks found.")
+        controller = getattr(self, "sync_center_controller", None)
+        if controller is not None and controller._batch_running():
+            QMessageBox.information(
+                self, "Synchronization active", "Review files after synchronization finishes."
+            )
             return
-
-        confirm = QMessageBox.question(
-            self,
-            "Remove missing tracks?",
-            f"Remove {len(missing)} missing tracks from the Music Vault list?"
+        dialog = LibraryAvailabilityDialog(
+            LibraryAvailability(self.db, ffprobe_path=self.import_ffprobe_path()), self
         )
-
-        if confirm != QMessageBox.Yes:
+        dialog.exec()
+        changed = dialog.changed
+        dialog.deleteLater()
+        if not changed:
             return
-
-        self.db.conn.executemany("DELETE FROM playlist_tracks WHERE track_id=?", missing)
-        self.db.conn.executemany("DELETE FROM tracks WHERE id=?", missing)
-        self.db.conn.commit()
-
         self.invalidate_browser_data(BrowserInvalidationReason.REMOVE_MISSING)
         self.refresh_current_view()
+        self.listening.refresh_queue()
         self.write_app_status()
-
-        QMessageBox.information(self, "Cleaned", f"Removed {len(missing)} missing tracks.")
 
     def audio_device_key(self, device) -> str:
         try:
@@ -4892,7 +4915,9 @@ class MusicVaultWindow(QMainWindow):
 
             if key and key != self.current_audio_device_key:
                 volume = self.audio_output.volume()
+                muted = self.audio_output.isMuted()
                 self.audio_output.setDevice(device)
+                self.audio_output.setMuted(muted)
                 self.audio_output.setVolume(volume)
                 self.current_audio_device_key = key
 
@@ -5858,20 +5883,26 @@ class MusicVaultWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder.resolve())))
 
     def open_default_download_folder(self) -> None:
-        folder = Path(
+        self._reveal_download_folder(Path(
             self.settings_download_folder.text().strip()
             or self.config.get("download_folder")
             or default_downloads_dir()
-        )
-        folder.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder.resolve())))
+        ))
 
     def open_source_download_root(self) -> None:
-        folder = Path(
-            self.config.get("download_folder") or default_downloads_dir()
-        ) / "sources"
-        folder.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder.resolve())))
+        self._reveal_download_folder(Path(self.config.get("download_folder") or default_downloads_dir()))
+
+    def _reveal_download_folder(self, folder: Path) -> None:
+        try:
+            folder = folder.expanduser()
+            if folder.is_absolute() and folder.is_dir():
+                if QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+                    return
+        except (OSError, ValueError, RuntimeError):
+            pass
+        self.statusBar().showMessage(
+            "Downloads folder unavailable. Check the drive and download location in Settings.", 5000
+        )
 
     def clear_failed_downloads(self) -> None:
         controller = getattr(self, "sync_center_controller", None)
@@ -6269,6 +6300,7 @@ class MusicVaultWindow(QMainWindow):
             event.ignore()
             QTimer.singleShot(100, self.close)
             return
+        self._recovery.close()
         history = getattr(self, "listening_history", None)
         if history is not None:
             history.accepted_close()

@@ -37,6 +37,8 @@ from .youtube_sync import (
     AuthorizedYouTubePlaylistSyncer,
     YouTubeSyncConfig,
     scan_existing_downloads,
+    validate_playlist_snapshot,
+    verified_download_identity,
     write_imported_archive,
 )
 
@@ -73,6 +75,43 @@ def _default_syncer_factory(
     progress: Callable[[str], None],
 ):
     return AuthorizedYouTubePlaylistSyncer(config, progress=progress)
+
+
+def _validate_provider_result(source: SyncSource, result: SyncResult, root: Path) -> None:
+    """Reject inconsistent authority before any import or membership mutation."""
+    if not isinstance(result, SyncResult) or result.saved_source_id != source.id:
+        raise ValueError("Invalid source identity.")
+    snapshot = result.snapshot
+    if result.status == "failed":
+        # Readiness can fail before the playlist ID has been parsed.
+        if (result.playlist_id not in (None, source.external_id)
+                or result.import_items or result.successful_video_ids
+                or (snapshot is not None and (
+                    snapshot.complete or snapshot.playlist_id not in (None, source.external_id)
+                ))):
+            raise ValueError("Inconsistent failed playlist snapshot.")
+        return
+    if (result.status not in ("complete", "complete_with_issues")
+            or result.playlist_id != source.external_id or snapshot is None
+            or type(result.visible_item_count) is not int
+            or result.visible_item_count != len(snapshot.items)):
+        raise ValueError("Inconsistent playlist snapshot.")
+    validate_playlist_snapshot(snapshot, source.external_id)
+    occurrences = {item.source_item_id: item.video_id for item in snapshot.items}
+    available = {item.video_id for item in snapshot.items if item.available}
+    if not result.successful_video_ids.issubset(available):
+        raise ValueError("Unexpected video identity.")
+    for item in result.import_items:
+        if item.video_id not in available or any(
+            occurrences.get(key) != item.video_id for key in item.source_item_ids
+        ):
+            raise ValueError("Unexpected import identity.")
+        if not verified_download_identity(Path(item.path), root, item.video_id):
+            raise ValueError("Unverified import path.")
+        if item.private_cover_path and not verified_download_identity(
+            Path(item.private_cover_path), Path(item.path).parent, item.video_id
+        ):
+            raise ValueError("Unverified import artwork path.")
 
 
 class MultiSourceSyncOrchestrator:
@@ -324,12 +363,22 @@ class MultiSourceSyncOrchestrator:
         valid_database_ids: set[str],
         acquisition_evidence: dict[str, _AcquisitionEvidence],
     ) -> SyncResult:
-        folders = SourceDownloadFolders(self.db, self.download_root)
-        # The real provider resolves after remote enumeration, before media
-        # acquisition. The path remains available to older synthetic adapters.
-        source_destination = folders.get(source) or self.download_root / safe_playlist_component(
-            source.remote_title or source.display_label, source.external_id
-        )
+        try:
+            folders = SourceDownloadFolders(self.db, self.download_root)
+            # The real provider resolves after remote enumeration, before media
+            # acquisition. The path remains available to older synthetic adapters.
+            source_destination = folders.get(source) or self.download_root / safe_playlist_component(
+                source.remote_title or source.display_label, source.external_id
+            )
+        except (OSError, ValueError, RuntimeError):
+            reason = "The source download folder is unavailable or unsafe. Check its location and permissions."
+            result = SyncResult.failed_result(
+                reason, playlist_id=source.external_id, saved_source_id=source.id,
+                source_label=source.display_label,
+                snapshot=PlaylistSnapshot.failed(reason, playlist_id=source.external_id),
+            )
+            self._persist_source_outcome(source, batch_token, result)
+            return result
 
         def resolve_destination(title: str, playlist_id: str) -> Path:
             if playlist_id != source.external_id:
@@ -378,30 +427,21 @@ class MultiSourceSyncOrchestrator:
         try:
             syncer = self.syncer_factory(config, report)
             result = syncer.sync()
-            if not isinstance(result, SyncResult):
-                raise RuntimeError("The source provider returned an invalid result.")
-        except Exception as exc:
+            _validate_provider_result(source, result, self.download_root)
+        except Exception:
+            reason = "Could not verify this source's playlist. Previous memberships were kept."
             result = SyncResult.failed_result(
-                exc,
+                reason,
                 playlist_id=source.external_id,
                 saved_source_id=source.id,
                 source_label=source.display_label,
-                snapshot=PlaylistSnapshot.failed(exc, playlist_id=source.external_id),
+                snapshot=PlaylistSnapshot.failed(reason, playlist_id=source.external_id),
             )
 
-        result.saved_source_id = source.id
         result.source_label = source.display_label
-        if result.playlist_id and result.playlist_id != source.external_id:
-            result = SyncResult.failed_result(
-                "The provider returned a different playlist identity.",
-                playlist_id=source.external_id,
-                saved_source_id=source.id,
-                source_label=source.display_label,
-                snapshot=PlaylistSnapshot.failed(
-                    "The provider returned a different playlist identity.",
-                    playlist_id=source.external_id,
-                ),
-            )
+        if result.status == "failed":
+            self._persist_source_outcome(source, batch_token, result)
+            return result
 
         try:
             imported_count = self._import_source_items(
@@ -461,7 +501,7 @@ class MultiSourceSyncOrchestrator:
         """Atomically publish one source's authoritative database outcome."""
 
         with self.conn:
-            if result.snapshot is not None and result.snapshot.complete:
+            if result.status != "failed" and result.snapshot is not None and result.snapshot.complete:
                 result.removed_occurrence_count = self._reconcile_complete_snapshot(
                     source, result
                 )
@@ -959,9 +999,12 @@ class MultiSourceSyncOrchestrator:
             )
 
     def _resolve_source_failures(self, source: SyncSource, result: SyncResult) -> None:
-        if not result.successful_video_ids:
+        # Distinct occurrences can include both an available copy and an
+        # unavailable one. Don't resolve a failure just recorded this run.
+        resolved_ids = result.successful_video_ids.difference(f.video_id for f in result.failures)
+        if not resolved_ids:
             return
-        placeholders = ",".join("?" for _ in result.successful_video_ids)
+        placeholders = ",".join("?" for _ in resolved_ids)
         self.conn.execute(
             f"UPDATE sync_failures SET status='resolved', resolved_at=? "
             f"WHERE sync_source_id=? AND status='unresolved' "
@@ -969,7 +1012,7 @@ class MultiSourceSyncOrchestrator:
             (
                 result.finished_at,
                 source.id,
-                *sorted(result.successful_video_ids),
+                *sorted(resolved_ids),
             ),
         )
 

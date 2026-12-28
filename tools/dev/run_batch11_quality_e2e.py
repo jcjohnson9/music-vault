@@ -495,6 +495,8 @@ class FakeSyncer(AuthorizedYouTubePlaylistSyncer):
         # weakening that production guard or touching a credential source.
         self.config = config
         self.progress = progress or (lambda _message: None)
+        self._anonymous_media_only = False
+        self._diagnostic_limits = None
         self._ffmpeg_discovery = None
         self.config.output_dir.mkdir(parents=True, exist_ok=True)
         self.config.archive_file.parent.mkdir(parents=True, exist_ok=True)
