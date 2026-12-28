@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import Counter, OrderedDict, defaultdict
+from copy import copy
 from dataclasses import dataclass, field
 from itertools import chain, islice
 import unicodedata
@@ -236,6 +237,13 @@ class LocalSearchIndex:
     @property
     def recent_count(self) -> int:
         return len(self._recent)
+
+    def query_snapshot(self) -> LocalSearchIndex:
+        """Share immutable postings, but keep worker recency and diagnostics private."""
+        snapshot = copy(self)
+        snapshot._recent = self._recent.copy()
+        snapshot.last_search_stats = SearchStatistics()
+        return snapshot
 
     def mark_used(self, kind: SearchKind, key: str) -> None:
         """Remember a resolved user action; stale identities are ignored."""

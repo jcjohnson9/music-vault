@@ -17,10 +17,12 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
-import requests
+if TYPE_CHECKING:
+    import requests
+
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, Signal, Slot
 from PySide6.QtGui import QColor, QImage, QImageReader, QLinearGradient, QPainter
 
@@ -518,6 +520,8 @@ class SafeArtistImageTransport:
         if not runtime_policy_for().allows_provider_construction(token_backed=False):
             raise ArtistImageUnavailableError("provider_work_deferred")
         if self.session is None:
+            import requests
+
             self.session = requests.Session()
             self.session.trust_env = False
         return self.session
@@ -545,6 +549,8 @@ class SafeArtistImageTransport:
         # Policy must be checked before request preparation or URL validation
         # can construct a transport or reach DNS.
         session = self._network_session()
+        import requests
+
         request = requests.Request(
             "GET",
             url,
@@ -2273,7 +2279,45 @@ class ArtistImageCache:
                 for file_path in self._record_files(record) - remaining:
                     file_path.unlink(missing_ok=True)
 
+    def has_entries(self) -> bool:
+        with self._lock:
+            return bool(self._load()["entries"])
+
     def rekey(self, old_identity: ArtistIdentity, new_identity: ArtistIdentity) -> bool:
+        return bool(self.rekey_many([((old_identity,), new_identity)]))
+
+    def rekey_many(
+        self, groups: Sequence[tuple[Sequence[ArtistIdentity], ArtistIdentity]]
+    ) -> int:
+        """Apply ordered, first-match aliases in a single atomic index update.
+
+        The count denotes matches, not writes. An already-canonical hit must
+        still suppress fallback to potentially unrelated name-only records.
+        """
+        with self._lock:
+            original = self._load()
+            if not original["entries"] or not groups:
+                return 0
+            # The helper replaces records and alias lists, never mutates
+            # their contents. Only the two mapping shells need copying.
+            pending = dict(original, entries=original["entries"].copy(),
+                           aliases=original["aliases"].copy())
+            matched = 0
+            try:
+                for candidates, target in groups:
+                    for candidate in candidates:
+                        if self._rekey_entry(pending, candidate, target):
+                            matched += 1
+                            break
+                if pending != original:
+                    self._manifest = pending
+                    self._write_manifest()
+            except Exception:
+                self._manifest = original
+                raise
+            return matched
+
+    def _rekey_entry(self, manifest: dict, old_identity: ArtistIdentity, new_identity: ArtistIdentity) -> bool:
         """Expose an old cache entry through a canonical identity without loss.
 
         Resolved source entries remain in the manifest so a later rekey cannot
@@ -2282,75 +2326,70 @@ class ArtistImageCache:
         normal lookup applies the deterministic portrait-selection policy.
         """
 
-        with self._lock:
-            entries = self._load()["entries"]
-            # Provider-backed identities must never consume an unrelated
-            # same-name legacy entry. The caller may explicitly issue a
-            # separate name-only rekey after exact provider probes fail.
-            old_keys = (self._entry_key(old_identity),)
-            source_key = next(
-                (key for key in old_keys if isinstance(entries.get(key), dict)), None
-            )
-            if source_key is None:
-                return False
-            record = dict(entries[source_key])
-            target_key = self._entry_key(new_identity)
-            if record.get("status") == ArtistImageStatus.RESOLVED.value:
-                target = entries.get(target_key)
-                if source_key == target_key:
-                    historical_aliases = list(record.get("historical_aliases") or ())
-                    old_normalized = str(record.get("normalized_key") or "")
-                    if old_normalized and old_normalized != new_identity.normalized_key:
-                        historical_aliases.append(old_normalized)
-                    record["requested_display_name"] = new_identity.display_name
-                    record["normalized_key"] = new_identity.normalized_key
-                    record["identity_key"] = new_identity.cache_identity
-                    record["canonical_artist_id"] = new_identity.canonical_artist_id
-                    record["historical_aliases"] = list(
-                        dict.fromkeys(
-                            (*historical_aliases, *new_identity.historical_aliases)
-                        )
+        entries = manifest["entries"]
+        # Provider-backed identities must never consume an unrelated
+        # same-name legacy entry. The caller may explicitly issue a
+        # separate name-only rekey after exact provider probes fail.
+        source_key = self._entry_key(old_identity)
+        if not isinstance(entries.get(source_key), dict):
+            return False
+        record = dict(entries[source_key])
+        target_key = self._entry_key(new_identity)
+        if record.get("status") == ArtistImageStatus.RESOLVED.value:
+            target = entries.get(target_key)
+            if source_key == target_key:
+                historical_aliases = list(record.get("historical_aliases") or ())
+                old_normalized = str(record.get("normalized_key") or "")
+                if old_normalized and old_normalized != new_identity.normalized_key:
+                    historical_aliases.append(old_normalized)
+                record["requested_display_name"] = new_identity.display_name
+                record["normalized_key"] = new_identity.normalized_key
+                record["identity_key"] = new_identity.cache_identity
+                record["canonical_artist_id"] = new_identity.canonical_artist_id
+                record["historical_aliases"] = list(
+                    dict.fromkeys(
+                        (*historical_aliases, *new_identity.historical_aliases)
                     )
-                    entries[target_key] = record
-                elif (
-                    not isinstance(target, dict)
-                    or target.get("status") != ArtistImageStatus.RESOLVED.value
-                ):
-                    canonical_record = dict(record)
-                    canonical_record["requested_display_name"] = new_identity.display_name
-                    canonical_record["normalized_key"] = new_identity.normalized_key
-                    canonical_record["identity_key"] = new_identity.cache_identity
-                    canonical_record["canonical_artist_id"] = (
-                        new_identity.canonical_artist_id
-                    )
-                    canonical_record["historical_aliases"] = list(
-                        new_identity.historical_aliases
-                    )
-                    entries[target_key] = canonical_record
-                aliases = self._load().setdefault("aliases", {})
-                for cache_identity in new_identity.cache_identities:
-                    alias_key = self._identity_key(cache_identity)
-                    values = aliases.get(alias_key)
-                    targets = [values] if isinstance(values, str) else list(values or ())
-                    for candidate_key in (source_key, target_key):
-                        if candidate_key not in targets:
-                            targets.append(candidate_key)
-                    aliases[alias_key] = targets
-            else:
-                # Negative malformed-name cache entries intentionally disappear
-                # so an explicitly enabled refresh may retry the canonical
-                # identity. They never represent portrait content to preserve.
-                entries.pop(source_key, None)
-                aliases = self._load().get("aliases") or {}
-                for alias_key, targets in tuple(aliases.items()):
-                    values = [targets] if isinstance(targets, str) else list(targets or ())
-                    remaining = [value for value in values if value != source_key]
-                    if remaining:
-                        aliases[alias_key] = remaining
-                    else:
-                        aliases.pop(alias_key, None)
-            self._write_manifest()
-            return True
+                )
+                entries[target_key] = record
+            elif (
+                not isinstance(target, dict)
+                or target.get("status") != ArtistImageStatus.RESOLVED.value
+            ):
+                canonical_record = dict(record)
+                canonical_record["requested_display_name"] = new_identity.display_name
+                canonical_record["normalized_key"] = new_identity.normalized_key
+                canonical_record["identity_key"] = new_identity.cache_identity
+                canonical_record["canonical_artist_id"] = (
+                    new_identity.canonical_artist_id
+                )
+                canonical_record["historical_aliases"] = list(
+                    new_identity.historical_aliases
+                )
+                entries[target_key] = canonical_record
+            aliases = manifest.setdefault("aliases", {})
+            for cache_identity in new_identity.cache_identities:
+                alias_key = self._identity_key(cache_identity)
+                values = aliases.get(alias_key)
+                targets = [values] if isinstance(values, str) else list(values or ())
+                for candidate_key in (source_key, target_key):
+                    if candidate_key not in targets:
+                        targets.append(candidate_key)
+                aliases[alias_key] = targets
+        else:
+            # Negative malformed-name cache entries intentionally disappear
+            # so an explicitly enabled refresh may retry the canonical
+            # identity. They never represent portrait content to preserve.
+            entries.pop(source_key, None)
+            aliases = manifest.get("aliases") or {}
+            for alias_key, targets in tuple(aliases.items()):
+                values = [targets] if isinstance(targets, str) else list(targets or ())
+                remaining = [value for value in values if value != source_key]
+                if remaining:
+                    aliases[alias_key] = remaining
+                else:
+                    aliases.pop(alias_key, None)
+        return True
 
     def repair_index(
         self,

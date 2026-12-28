@@ -56,6 +56,11 @@ def _utc_now() -> str:
 
 
 class MusicVaultDB:
+    @classmethod
+    def open_existing_for_import(cls, db_path: str | Path) -> MusicVaultDB:
+        """Worker-owned connection; never initialize, migrate or seed at open."""
+        return cls(db_path, _existing_only=True)
+
     def __init__(
         self,
         db_path: str | Path | None = None,
@@ -63,6 +68,7 @@ class MusicVaultDB:
         backup_dir: str | Path | None = None,
         youtube_download_root: str | Path | None = None,
         legacy_failure_file: str | Path | None = None,
+        _existing_only: bool = False,
     ) -> None:
         self.db_path = Path(db_path) if db_path is not None else database_path()
         self.backup_dir = (
@@ -84,12 +90,19 @@ class MusicVaultDB:
         self.initialized_new_database = False
         self.last_migration_backup: Path | None = None
 
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
+        if _existing_only:
+            self.conn = sqlite3.connect(self.db_path.absolute().as_uri() + "?mode=rw", uri=True)
+            if self.conn.execute("PRAGMA user_version").fetchone()[0] != CURRENT_SCHEMA_VERSION:
+                self.conn.close()
+                raise RuntimeError("Import requires an existing current library.")
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA busy_timeout=5000")
-        self.migrate()
+        if not _existing_only:
+            self.migrate()
         self.listening = ListeningStore(self.conn)
 
         if legacy_failure_file is not None:

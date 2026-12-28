@@ -63,12 +63,8 @@ def test_no_secret_status_readiness_never_opens_credentials(
 
 def test_no_network_defers_every_transport_factory(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv(NO_NETWORK_ENVIRONMENT, "1")
-    monkeypatch.setattr(musicbrainz_enricher.requests, "Session", _deny_session)
-    monkeypatch.setattr(discogs.requests, "Session", _deny_session)
-    monkeypatch.setattr(lrclib.requests, "Session", _deny_session)
-    monkeypatch.setattr(artwork.requests, "Session", _deny_session)
-    monkeypatch.setattr(discogs_artwork.requests, "Session", _deny_session)
-    monkeypatch.setattr(artist_images.requests, "Session", _deny_session)
+    # Patch the shared entry point, including transports imported on demand.
+    monkeypatch.setattr("requests.Session", _deny_session)
 
     musicbrainz = musicbrainz_enricher.MusicBrainzProvider(resolver=_deny_resolver)
     discogs_provider = discogs.DiscogsProvider(

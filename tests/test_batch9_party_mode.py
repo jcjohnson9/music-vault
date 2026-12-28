@@ -895,6 +895,7 @@ def test_actual_party_settings_persist_unrelated_values_and_apply_live(
 ) -> None:
     window, data = isolated_music_vault_window
     monkeypatch.setattr(QMessageBox, "information", lambda *_args, **_kwargs: QMessageBox.Ok)
+    window.pages.setCurrentWidget(window.settings_page)
     window.open_party_mode()
     qapp.processEvents()
     window.settings_party_preset.setCurrentText("Aurora")

@@ -8,10 +8,12 @@ import socket
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-import requests
+if TYPE_CHECKING:
+    import requests
+
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 from PySide6.QtGui import QImage, QImageReader, QImageWriter
 
@@ -375,6 +377,8 @@ class CoverArtArchiveProvider:
         if not runtime_policy_for().allows_provider_construction(token_backed=False):
             raise ArtworkError("provider_work_deferred")
         if self.session is None:
+            import requests
+
             self.session = requests.Session()
             self.session.trust_env = False
         return self.session
@@ -407,6 +411,8 @@ class CoverArtArchiveProvider:
         release_id = self._release_id(release_id)
         # Block optional provider work before URL validation reaches DNS.
         session = self._network_session()
+        import requests
+
         current_url = f"https://coverartarchive.org/release/{release_id}/front-500"
         for redirect_count in range(MAX_REDIRECTS + 1):
             current_url = validate_cover_art_url(current_url, resolver=self.resolver)

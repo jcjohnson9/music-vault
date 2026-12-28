@@ -1264,7 +1264,10 @@ def browser_revision(conn: sqlite3.Connection) -> BrowserRevision:
     )
 
 
-def query_album_summaries(conn: sqlite3.Connection) -> tuple[AlbumSummary, ...]:
+def query_album_summaries(
+    conn: sqlite3.Connection, *, include_covers: bool = True,
+) -> tuple[AlbumSummary, ...]:
+    """Return canonical browser identities; text-only callers skip all cover probes."""
     configure_browser_connection(conn)
     canonical = _has_canonical_album_schema(conn)
     canonical_rows = (
@@ -1274,7 +1277,7 @@ def query_album_summaries(conn: sqlite3.Connection) -> tuple[AlbumSummary, ...]:
         _UNMAPPED_ALBUM_SUMMARY_SQL if canonical else _ALBUM_SUMMARY_SQL
     ).fetchall()
     covers: Mapping[int, str] = {}
-    if canonical:
+    if canonical and include_covers:
         from music_vault.metadata.canonical_albums import representative_album_covers
 
         covers = representative_album_covers(
@@ -1324,7 +1327,7 @@ def query_album_summaries(conn: sqlite3.Connection) -> tuple[AlbumSummary, ...]:
             track_count=int(row["track_count"]),
             representative_cover_path=(
                 None
-                if str(row["title_key"]) == ""
+                if not include_covers or str(row["title_key"]) == ""
                 else str(row["cover_path"])
                 if row["cover_path"] is not None
                 else None

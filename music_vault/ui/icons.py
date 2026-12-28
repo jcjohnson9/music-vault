@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Final
 
-from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtCore import QByteArray, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
@@ -102,14 +102,17 @@ def _normalized_dpr(value: float) -> float:
     return round(min(dpr, 4.0), 2)
 
 
-@lru_cache(maxsize=1024)
-def _render_icon_pixmap_cached(
-    name: str,
-    size: int,
-    color_name: str,
-    dpr: float,
-) -> QPixmap:
-    renderer = QSvgRenderer(str(icon_path(name)))
+@lru_cache(maxsize=len(_ICON_FILES))
+def _svg(name: str) -> bytes:
+    try:
+        return icon_path(name).read_bytes()
+    except OSError:
+        return b""
+
+
+@lru_cache(maxsize=256)
+def _mask(name: str, size: int, dpr: float) -> QPixmap:
+    renderer = QSvgRenderer(QByteArray(_svg(name)))
     if not renderer.isValid():
         return QPixmap()
 
@@ -120,6 +123,23 @@ def _render_icon_pixmap_cached(
 
     painter = QPainter(pixmap)
     renderer.render(painter, QRectF(0.0, 0.0, float(size), float(size)))
+    painter.end()
+    return pixmap
+
+
+@lru_cache(maxsize=1024)
+def _render_icon_pixmap_cached(
+    name: str,
+    size: int,
+    color_name: str,
+    dpr: float,
+) -> QPixmap:
+    # QPixmap detaches on write: normal, hover and disabled modes share
+    # one vector rasterization without resampling or recoloring the mask.
+    pixmap = QPixmap(_mask(name, size, dpr))
+    if pixmap.isNull():
+        return pixmap
+    painter = QPainter(pixmap)
     painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
     painter.fillRect(QRectF(0.0, 0.0, float(size), float(size)), QColor(color_name))
     painter.end()
@@ -208,6 +228,8 @@ def ui_icon(
 
 
 def clear_icon_cache() -> None:
+    _svg.cache_clear()
+    _mask.cache_clear()
     _render_icon_pixmap_cached.cache_clear()
     _ui_icon_cached.cache_clear()
 

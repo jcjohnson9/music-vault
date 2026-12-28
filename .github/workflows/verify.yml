@@ -16,12 +16,16 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
       - name: Install development requirements
         run: python -m pip install -r requirements-dev.txt
 
       - name: Run synthetic regression tests
-        run: python -B -m pytest -q
+        run: python -B -m pytest -q --durations=15
 
       - name: Verify source
         run: python -B tools/verify_music_vault.py

@@ -93,7 +93,7 @@ from music_vault.core.db import MusicVaultDB
 from music_vault.core.source_download_folders import SourceDownloadFolders
 from music_vault.core.desktop_shortcut import create_or_update_desktop_shortcut
 from music_vault.core.ffmpeg import FFmpegDiscoveryResult, discover_ffmpeg
-from music_vault.core.acquisition_runtime import acquisition_readiness
+from music_vault.core.app_status import _api_ready as stored_api_key
 from music_vault.core.app_status import write_app_status as export_app_status
 from music_vault.core.audio_quality import profile_description
 from music_vault.core.audio_quality_config import (
@@ -107,8 +107,6 @@ from music_vault.core.audio_quality_config import (
 from music_vault.core.importer import (
     ImportSourceContext,
     import_file,
-    import_folder,
-    refresh_covers_for_library,
 )
 from music_vault.core.library_browser import (
     AlbumSummary,
@@ -132,10 +130,16 @@ from music_vault.ui.listening_library import ListeningLibraryController
 from music_vault.ui.listening_history import ListeningHistoryBridge
 from music_vault.ui.windows_transport import WindowsTransportController
 from music_vault.core.runtime_policy import RuntimePolicy
+from music_vault.core.settings_store import (
+    read_config,
+    remove_credential,
+    validate_youtube_key,
+    write_config,
+    write_credential,
+)
 from music_vault.core.playback_state import (
     DEFAULT_VOLUME_PERCENT,
     build_track_row_map,
-    config_for_persistence,
     is_track_file,
     normalize_volume_percent,
 )
@@ -158,14 +162,12 @@ from music_vault.core.paths import (
     youtube_failed_ids_path,
 )
 from music_vault.core.safety import sanitize_error_text
-from music_vault.core.multi_source_sync import MultiSourceSyncOrchestrator
 from music_vault.core.playlist_membership import PlaylistMembershipService
 from music_vault.core.sync_sources import (
     SyncSourceService,
     normalize_youtube_playlist_source,
 )
 from music_vault.core.sync_result import SyncFailure, SyncResult, sync_ui_values
-from music_vault.core.youtube_sync import YouTubeSyncConfig, AuthorizedYouTubePlaylistSyncer, write_imported_archive
 from music_vault.metadata.service import MetadataChangeResult, MetadataService
 from music_vault.metadata.intelligence_settings import (
     DISCOGS_CONSENT_VERSION,
@@ -196,6 +198,7 @@ from music_vault.ui.components import (
     SearchField,
 )
 from music_vault.ui.browser_loader import BrowserSummaryLoader
+from music_vault.ui.status_publisher import StatusPublisher
 from music_vault.ui.icons import render_icon_pixmap, ui_icon
 from music_vault.ui.media_grid import (
     MediaFilterProxyModel,
@@ -206,8 +209,6 @@ from music_vault.ui.media_grid import (
     MediaItem,
     MediaKind,
 )
-from music_vault.ui.metadata_editor import MetadataEditorDialog
-from music_vault.ui.metadata_remediation import MetadataRemediationDialog
 from music_vault.ui.metadata_tasks import MetadataTaskResult, MetadataTaskRunner
 from music_vault.ui.onboarding import (
     FirstRunWizard,
@@ -233,7 +234,6 @@ from music_vault.ui.party_lyrics import (
     normalize_lyrics_settings,
 )
 from music_vault.lyrics.cache import LyricsCache
-from music_vault.ui.review import schedule_ui_review
 from music_vault.ui.sync_center import (
     SyncCenterController,
     SyncCenterWidget,
@@ -284,6 +284,12 @@ class _PolicyGuardedDiscogsTokenStore:
         return bool(self.read())
 
 
+def write_imported_archive(path, identities):
+    from music_vault.core.youtube_sync import write_imported_archive as save
+
+    return save(path, identities)
+
+
 class YouTubeSyncWorker(QThread):
     progress = Signal(str)
     finished_ok = Signal(object)
@@ -315,6 +321,11 @@ class YouTubeSyncWorker(QThread):
 
     def run(self) -> None:
         try:
+            from music_vault.core.youtube_sync import (
+                AuthorizedYouTubePlaylistSyncer,
+                YouTubeSyncConfig,
+            )
+
             output = Path(self.output_dir)
             config = YouTubeSyncConfig(
                 playlist_url=self.playlist_url,
@@ -415,19 +426,17 @@ class MusicVaultWindow(QMainWindow):
         self.resize(1380, 860)
         self.setMinimumSize(1100, 720)
 
-        runtime_evidence = inspect_runtime_evidence(
-            config_file=config_path(),
-            database_file=database_path(),
-            api_key_file=youtube_api_key_path(),
-            status_file=app_status_path(),
-        )
         self.config = self.load_config()
         self.discogs_token_store = DiscogsTokenStore(discogs_token_path())
         self._last_ffmpeg_discovery: FFmpegDiscoveryResult | None = None
         if (
-            runtime_evidence.established
-            and self.config.get("onboarding_completed") is not True
+            self.config.get("onboarding_completed") is not True
+            and self._config_state in {"primary", "missing"}
             and _config_supports_completion_inference(config_path())
+            and inspect_runtime_evidence(
+                config_file=config_path(), database_file=database_path(),
+                api_key_file=youtube_api_key_path(), status_file=app_status_path(),
+            ).established
         ):
             # Existing installations predate the guide. Infer completion rather
             # than interrupting or resetting a working personal library.
@@ -451,7 +460,8 @@ class MusicVaultWindow(QMainWindow):
             self.db,
             membership_service=self.playlist_membership_service,
         )
-        self._migrate_legacy_sync_source_from_config()
+        if self._config_state in {"primary", "missing"}:
+            self._migrate_legacy_sync_source_from_config()
         self.sync_center_controller: SyncCenterController | None = None
         self._close_after_sync = False
         self.metadata_service = MetadataService(self.db)
@@ -547,7 +557,10 @@ class MusicVaultWindow(QMainWindow):
 
         self.audio_device_timer = QTimer(self)
         self.audio_device_timer.timeout.connect(self.use_system_default_audio_output)
-        self.audio_device_timer.start(2000)
+        self._media_devices = QMediaDevices(self)
+        self._media_devices.audioOutputsChanged.connect(self.use_system_default_audio_output)
+        # A few drivers miss a default-only change. Retain a low-frequency fallback.
+        self.audio_device_timer.start(30000)
 
         self.player.positionChanged.connect(self.on_position_changed)
         self.player.durationChanged.connect(self.on_duration_changed)
@@ -568,6 +581,8 @@ class MusicVaultWindow(QMainWindow):
             self.global_play_pause_event_filter
         )
 
+        self.status_publisher = StatusPublisher(self, export_app_status)
+        self.status_publisher.changed.connect(self._refresh_health_display)
         self.listening = ListeningController(self)
         self.listening_library = ListeningLibraryController(self)
         self.build_ui()
@@ -575,7 +590,9 @@ class MusicVaultWindow(QMainWindow):
         self.load_library()
         self.load_playlists()
         self.refresh_settings_status()
-        self.on_multi_source_status_transition({})
+        self.on_multi_source_status_transition(
+            {"active_sync_batch": False, "active_sync_source_index": None}
+        )
         self.windows_transport = WindowsTransportController(self)
         self.listening_history = ListeningHistoryBridge(self, self.db.listening)
         self.listening_history.changed.connect(self.listening_library.changed)
@@ -683,17 +700,12 @@ class MusicVaultWindow(QMainWindow):
     def load_config(self) -> dict:
         config = self.default_config()
         path = self.config_file_path()
-        saved: dict | None = None
-
-        try:
-            if path.exists():
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-
-                if isinstance(loaded, dict):
-                    saved = loaded
-                    config.update(saved)
-        except Exception:
-            pass
+        saved, self._config_state = read_config(path)
+        if saved is not None:
+            folder = saved.get("download_folder")
+            if not isinstance(folder, str) or not folder.strip() or "\x00" in folder:
+                saved.pop("download_folder", None)
+            config.update(saved)
 
         audio_source = saved if isinstance(saved, dict) else config
         migrated_audio, needs_audio_migration = migrate_audio_quality_config(
@@ -720,27 +732,22 @@ class MusicVaultWindow(QMainWindow):
         config.update(normalize_party_mode_settings(party_source))
         config.update(normalize_lyrics_settings(config))
         config.update(normalize_metadata_intelligence_settings(config))
-        if needs_party_migration or needs_audio_migration:
+        if self._config_state == "primary" and (needs_party_migration or needs_audio_migration):
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                temporary = path.with_name(f"{path.name}.tmp")
-                temporary.write_text(
-                    json.dumps(config_for_persistence(config), indent=2),
-                    encoding="utf-8",
-                )
-                temporary.replace(path)
-            except OSError:
+                write_config(path, config)
+            except (OSError, ValueError, TypeError, RecursionError):
                 # An unwritable config must never prevent Music Vault startup.
                 pass
         return config
 
-    def save_config(self) -> None:
-        path = self.config_file_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(config_for_persistence(self.config), indent=2),
-            encoding="utf-8",
-        )
+    def save_config(self) -> bool:
+        try:
+            write_config(self.config_file_path(), self.config)
+        except (OSError, ValueError, TypeError, RecursionError):
+            self.statusBar().showMessage("Settings could not be saved. Check Settings for details.", 6000)
+            return False
+        self._config_state = "primary"
+        return True
 
     def initialize_volume_controls(self) -> int:
         volume = normalize_volume_percent(
@@ -791,33 +798,61 @@ class MusicVaultWindow(QMainWindow):
         return youtube_api_key_path()
 
     def read_saved_api_key(self) -> str:
-        if not MusicVaultWindow._current_runtime_policy(self).secrets_allowed:
-            return ""
-        path = self.api_key_path()
+        """Compatibility shim: an existing credential never goes into a widget."""
+        return ""
 
-        if not path.exists():
-            return ""
+    def youtube_key_stored(self) -> bool:
+        return stored_api_key(self.db)
 
-        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    def save_youtube_api_key(self) -> None:
+        policy = self._current_runtime_policy()
+        if policy.startup_provider_work_deferred:
+            self._show_provider_deferred()
+            return
+        try:
+            key = validate_youtube_key(self.settings_api_key.text(), policy)
+            write_credential(self.api_key_path(), key, policy)
+        except (ValueError, OSError):
+            QMessageBox.warning(
+                self, "Key not saved",
+                "Check the new key and access to the data folder. The saved key was not changed.",
+            )
+            return
+        self._youtube_key_changed("YouTube API key saved.")
+
+    def remove_youtube_api_key(self) -> None:
+        policy = self._current_runtime_policy()
+        if policy.startup_provider_work_deferred:
+            self._show_provider_deferred()
+            return
+        answer = QMessageBox.question(
+            self, "Remove YouTube API key?",
+            "Sync will need a new key. Downloaded music and playlists will be kept.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            remove_credential(self.api_key_path(), policy)
+        except (ValueError, OSError):
+            QMessageBox.warning(self, "Key not removed", "Check access to the data folder.")
+            return
+        self._youtube_key_changed("YouTube API key removed.")
+
+    def _youtube_key_changed(self, message: str) -> None:
+        self.settings_api_key.setText("")
+        stored = self.youtube_key_stored()
+        self.api_key_status.setText(
+            "YouTube API Key: Configured" if stored else "YouTube API Key: Missing"
+        )
+        self.api_status_card.value_label.setText("Key found" if stored else "Missing")
+        self.write_app_status()
+        self.statusBar().showMessage(message, 4000)
 
     def write_app_status(self, extra: dict | None = None) -> None:
         try:
-            track = self.db.get_track(self.current_track_id) if self.current_track_id else None
-            api_ready = bool(self.read_saved_api_key())
-            ffmpeg_ready = bool(self.find_ffmpeg_bin())
-            acquisition = acquisition_readiness()
-
             status_extra = {
-                "health": {
-                    "ok": api_ready and ffmpeg_ready and acquisition.ready,
-                    "api_ready": api_ready,
-                    "ffmpeg_ready": ffmpeg_ready,
-                },
                 "playback": {
-                    "currently_playing": self.current_track_id,
-                    "current_title": track["title"] if track else None,
-                    "current_artist": track["artist"] if track else None,
-                    "current_album": track["album"] if track else None,
                     "is_playing": self.player.playbackState() == QMediaPlayer.PlayingState,
                     "shuffle_enabled": self.shuffle_enabled,
                     "autoplay_enabled": self.autoplay_enabled,
@@ -844,7 +879,7 @@ class MusicVaultWindow(QMainWindow):
             }
 
             if self.app_sync_status is not None:
-                status_extra["sync"] = self.app_sync_status
+                status_extra["sync"] = dict(self.app_sync_status)
 
             if isinstance(extra, dict):
                 for section in ("health", "playback", "sync"):
@@ -864,9 +899,14 @@ class MusicVaultWindow(QMainWindow):
                     if field in extra:
                         status_extra[field] = extra[field]
 
-            export_app_status(self.db, self.config, status_extra)
+            publisher = getattr(self, "status_publisher", None)
+            if publisher is not None:
+                publisher.publish(status_extra)
+            else:
+                export_app_status(self.db, self.config, status_extra)
         except Exception:
-            pass
+            if getattr(self, "status_publisher", None) is not None:
+                self.status_publisher.failed = True
 
     def _ensure_party_audio_thread(self) -> PartyAudioAnalysisThread:
         thread = self.party_audio_thread
@@ -1031,12 +1071,14 @@ class MusicVaultWindow(QMainWindow):
         self.pages = QStackedWidget()
 
         self.library_page = self.build_library_page()
-        self.sync_page = self.build_sync_page()
-        self.settings_page = self.build_settings_page()
+        # Keep route widget identities stable while deferring the two optional trees.
+        self.sync_page = QWidget()
+        self.settings_page = QWidget()
 
         self.pages.addWidget(self.library_page)
         self.pages.addWidget(self.sync_page)
         self.pages.addWidget(self.settings_page)
+        self.pages.currentChanged.connect(self._ensure_page)
         self.pages.currentChanged.connect(self.update_sidebar_navigation_state)
 
         main_shell = QFrame()
@@ -1066,6 +1108,19 @@ class MusicVaultWindow(QMainWindow):
         self.update_sidebar_navigation_state()
 
 
+
+    def _ensure_page(self, index: int) -> None:
+        if index not in (1, 2):
+            return
+        page = self.pages.widget(index)
+        if page.layout() is not None:
+            return
+        content = self.build_sync_page() if index == 1 else self.build_settings_page()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(content)
+        if index == 2:
+            self.refresh_settings_status()
 
     def build_sidebar(self) -> QWidget:
         sidebar = QFrame()
@@ -1607,6 +1662,8 @@ class MusicVaultWindow(QMainWindow):
 
         if not self._provider_work_allowed():
             raise RuntimeError("Synchronization is disabled for this launch.")
+        from music_vault.core.multi_source_sync import MultiSourceSyncOrchestrator
+
         worker_db = MusicVaultDB(
             self.db.db_path,
             backup_dir=self.db.backup_dir,
@@ -1767,15 +1824,23 @@ class MusicVaultWindow(QMainWindow):
         youtube_title = QLabel("YouTube Sync")
         youtube_title.setObjectName("CardTitle")
 
-        api_label = QLabel("YouTube API Key")
-        api_label.setObjectName("MutedLabel")
-
         self.settings_api_key = QLineEdit()
         self.settings_api_key.setObjectName("SearchBox")
-        self.settings_api_key.setPlaceholderText("Paste or update your YouTube API key")
+        self.settings_api_key.setPlaceholderText("Paste a new key, then select Save Key")
         self.settings_api_key.setEchoMode(QLineEdit.Password)
         self.settings_api_key.setAccessibleName("YouTube API key")
-        self.settings_api_key.setText(self.read_saved_api_key())
+        self.settings_save_key = self.make_action_button(
+            "Save Key", "settings", self.save_youtube_api_key,
+            tooltip="Save or replace the stored YouTube API key. Saved keys are never displayed.",
+        )
+        self.settings_remove_key = self.make_action_button(
+            "Remove Key", "remove", self.remove_youtube_api_key, object_name="DangerButton",
+        )
+        key_row = QHBoxLayout()
+        for widget in (self.settings_api_key, self.settings_save_key, self.settings_remove_key):
+            widget.setEnabled(self._provider_work_allowed())
+            key_row.addWidget(widget)
+        key_row.setStretch(0, 1)
 
         folder_label = QLabel("Default Download Folder")
         folder_label.setObjectName("MutedLabel")
@@ -2234,8 +2299,8 @@ class MusicVaultWindow(QMainWindow):
         settings_layout.addLayout(release_actions)
         settings_layout.addSpacing(10)
         settings_layout.addWidget(youtube_title)
-        settings_layout.addWidget(api_label)
-        settings_layout.addWidget(self.settings_api_key)
+        settings_layout.addWidget(self.api_key_status)
+        settings_layout.addLayout(key_row)
         settings_layout.addWidget(folder_label)
         settings_layout.addLayout(folder_row)
         settings_layout.addWidget(quality_label)
@@ -2280,7 +2345,6 @@ class MusicVaultWindow(QMainWindow):
         settings_layout.addLayout(maintenance_row)
         settings_layout.addSpacing(10)
         settings_layout.addWidget(status_title)
-        settings_layout.addWidget(self.api_key_status)
         settings_layout.addWidget(self.ffmpeg_status)
         settings_layout.addWidget(self.db_status)
         settings_layout.addWidget(self.config_status)
@@ -3165,6 +3229,8 @@ class MusicVaultWindow(QMainWindow):
         """Move unambiguous legacy portrait entries to canonical identities."""
 
         try:
+            if not self.artist_image_cache.has_entries():
+                return 0
             rows = self.db.conn.execute(
                 """
                 WITH unambiguous_aliases AS (
@@ -3197,7 +3263,7 @@ class MusicVaultWindow(QMainWindow):
             # application startup or database migration.
             return 0
 
-        moved = 0
+        groups = []
         for row in rows:
             new_identity = ArtistIdentity.from_display_name(
                 row["display_name"],
@@ -3225,12 +3291,13 @@ class MusicVaultWindow(QMainWindow):
             old_identities.append(
                 ArtistIdentity.from_display_name(row["alias_name"])
             )
-            preserved = any(
-                self.artist_image_cache.rekey(identity, new_identity)
-                for identity in old_identities
-            )
-            moved += int(preserved)
-        return moved
+            groups.append((old_identities, new_identity))
+        try:
+            return self.artist_image_cache.rekey_many(groups)
+        except (OSError, TypeError, ValueError):
+            # The cache retains its prior manifest. A read-only or malformed
+            # portrait cache must not keep the library from opening.
+            return 0
 
     def _artist_image_result(
         self,
@@ -3450,6 +3517,9 @@ class MusicVaultWindow(QMainWindow):
     ) -> None:
         """Invalidate only browser data affected by a real library mutation."""
         plan = self.browser_summary_cache.invalidate(reason)
+        publisher = getattr(self, "status_publisher", None)
+        if publisher is not None and (plan.album_summaries or plan.artist_summaries):
+            publisher.invalidate_library()
         if plan.album_summaries:
             self.browser_summary_loader.invalidate("albums")
             self._browser_model_revisions["albums"] = None
@@ -3489,19 +3559,59 @@ class MusicVaultWindow(QMainWindow):
             self.listening.navigate(Route("artist_tracks", entity_key=key, section=section, label=label))
 
     def refresh_artwork(self) -> None:
-        updated = refresh_covers_for_library(self.db)
-        if updated:
-            self.invalidate_browser_data(BrowserInvalidationReason.ARTWORK_REFRESH)
-        self.refresh_current_view()
+        self._start_library_scan(None)
 
-        if updated:
-            QMessageBox.information(self, "Artwork refreshed", f"Updated artwork for {updated} tracks.")
-        else:
-            QMessageBox.information(
-                self,
-                "Artwork refreshed",
-                "No new embedded artwork found. New YouTube downloads should show artwork if thumbnails are embedded."
+    def library_scan_active(self) -> bool:
+        return getattr(self, "_library_scan", None) is not None
+
+    def cancel_library_scan(self, *, close_when_finished: bool = False) -> None:
+        if self.library_scan_active():
+            self._library_scan.close_when_finished |= close_when_finished
+            self._library_scan.request_stop()
+
+    def _start_library_scan(self, folder: str | None, *, wait_for_metadata: bool = False) -> bool:
+        from music_vault.ui.library_scan import LibraryScan
+
+        if self.library_scan_active():
+            self.statusBar().showMessage("A local library operation is already running.", 5000)
+            return False
+        controller = self.sync_center_controller
+        if ((self.sync_worker is not None and self.sync_worker.isRunning())
+                or (controller is not None and controller._batch_running())
+                or self._metadata_remediation_dialog is not None
+                or getattr(self, "_metadata_editor", None) is not None
+                or (not wait_for_metadata and self.metadata_intelligence_tasks.pending_count)):
+            self.statusBar().showMessage("Finish sync or metadata work before scanning local files.", 6000)
+            return False
+        self._library_scan = LibraryScan(self, folder)
+        self._library_scan.settled.connect(self._library_scan_finished)
+        self._library_scan.start()
+        return True
+
+    def _library_scan_finished(self, result) -> None:
+        closing = self._library_scan.close_when_finished
+        self._library_scan = None
+        if result.changed:
+            self.invalidate_browser_data(
+                BrowserInvalidationReason.IMPORT_FOLDER if result.importing
+                else BrowserInvalidationReason.ARTWORK_REFRESH
             )
+        if closing:
+            QTimer.singleShot(0, self, self.close)
+            return
+        if result.changed:
+            self.refresh_current_view()
+            if self.current_track_id is not None:
+                track = self.db.get_track(self.current_track_id)
+                if track is not None:
+                    self.set_cover_art(track["cover_path"])
+                    if self.party_mode_active and self.party_mode_window is not None:
+                        self.party_mode_window.refresh_from_host(force=True)
+            self.write_app_status()
+            if result.importing and not result.cancelled and not result.failed:
+                self.wake_metadata_intelligence()
+        self.statusBar().show()
+        self.statusBar().showMessage(result.summary(), 10000)
 
 
     def refresh_current_view(self) -> None:
@@ -3680,22 +3790,12 @@ class MusicVaultWindow(QMainWindow):
             )
 
     def import_music_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Choose music folder")
-
-        if not folder:
+        if self.library_scan_active():
+            self.statusBar().showMessage("A local library operation is already running.", 5000)
             return
-
-        count = import_folder(
-            self.db,
-            folder,
-            ffprobe_path=self.import_ffprobe_path(),
-        )
-        if count:
-            self.invalidate_browser_data(BrowserInvalidationReason.IMPORT_FOLDER)
-            self.wake_metadata_intelligence()
-        self.refresh_current_view()
-
-        QMessageBox.information(self, "Import complete", f"Imported or refreshed {count} audio files.")
+        folder = QFileDialog.getExistingDirectory(self, "Choose music folder")
+        if folder:
+            self._start_library_scan(folder)
 
     def choose_youtube_output(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Choose YouTube download folder")
@@ -3728,6 +3828,8 @@ class MusicVaultWindow(QMainWindow):
 
 
     def sync_youtube_playlist(self) -> None:
+        if MusicVaultWindow._wait_for_library_scan(self):
+            return
         if not self._provider_work_allowed():
             self._show_provider_deferred()
             return
@@ -4080,15 +4182,25 @@ class MusicVaultWindow(QMainWindow):
             return
         self.open_metadata_editor_for_track(track_ids[0], musicbrainz_tab=musicbrainz_tab)
 
+    def _wait_for_library_scan(self) -> bool:
+        if getattr(self, "_library_scan", None) is None:
+            return False
+        self.statusBar().showMessage("Wait for the local file scan to finish, or cancel it first.", 5000)
+        return True
+
     def open_metadata_editor_for_track(
         self, track_id: int, *, musicbrainz_tab: bool = False
     ) -> None:
+        if MusicVaultWindow._wait_for_library_scan(self):
+            return
         if self._metadata_editor is not None and self._metadata_editor.isVisible():
             self._metadata_editor.raise_()
             self._metadata_editor.activateWindow()
             return
         if self.db.get_track(int(track_id)) is None:
             return
+        from music_vault.ui.metadata_editor import MetadataEditorDialog
+
         dialog = MetadataEditorDialog(self.metadata_service, int(track_id), self)
         dialog.metadata_changed.connect(self.metadata_change_applied)
         dialog.finished.connect(lambda _result: setattr(self, "_metadata_editor", None))
@@ -4098,11 +4210,15 @@ class MusicVaultWindow(QMainWindow):
         dialog.open()
 
     def open_metadata_remediation(self) -> None:
+        if MusicVaultWindow._wait_for_library_scan(self):
+            return
         dialog = self._metadata_remediation_dialog
         if dialog is not None and dialog.isVisible():
             dialog.raise_()
             dialog.activateWindow()
             return
+        from music_vault.ui.metadata_remediation import MetadataRemediationDialog
+
         dialog = MetadataRemediationDialog(self.db, self)
         dialog.tracks_changed.connect(self.remediation_tracks_changed)
         dialog.edit_track_requested.connect(self.open_metadata_editor_for_track)
@@ -4614,6 +4730,9 @@ class MusicVaultWindow(QMainWindow):
         ticket = self._recovery.reject(self.current_track_id)
         if ticket is None:
             return
+        publisher = getattr(self, "status_publisher", None)
+        if publisher is not None:
+            publisher.invalidate_library()
         failed_source = self.player.source()
         history = getattr(self, "listening_history", None)
         if history is not None:
@@ -4880,6 +4999,8 @@ class MusicVaultWindow(QMainWindow):
         """Review unavailable files without deleting tracks or playlist origins."""
         from music_vault.ui.availability import LibraryAvailabilityDialog
 
+        if MusicVaultWindow._wait_for_library_scan(self):
+            return
         controller = getattr(self, "sync_center_controller", None)
         if controller is not None and controller._batch_running():
             QMessageBox.information(
@@ -4893,6 +5014,7 @@ class MusicVaultWindow(QMainWindow):
         changed = dialog.changed
         dialog.deleteLater()
         if not changed:
+            self.status_publisher.invalidate_library()
             return
         self.invalidate_browser_data(BrowserInvalidationReason.REMOVE_MISSING)
         self.refresh_current_view()
@@ -4926,10 +5048,9 @@ class MusicVaultWindow(QMainWindow):
                 except Exception:
                     description = "System Default"
 
+                self._audio_device_description = description
                 if hasattr(self, "ffmpeg_status"):
-                    current_text = self.ffmpeg_status.text()
-                    if "Audio Output:" not in current_text:
-                        self.ffmpeg_status.setText(current_text + f"\\nAudio Output: Following system default ({description})")
+                    self._refresh_health_display()
 
         except Exception:
             pass
@@ -4977,6 +5098,9 @@ class MusicVaultWindow(QMainWindow):
 
     def invalidate_ffmpeg_discovery(self) -> None:
         self._last_ffmpeg_discovery = None
+        publisher = getattr(self, "status_publisher", None)
+        if publisher is not None:
+            publisher.invalidate_tools()
 
     @staticmethod
     def onboarding_ffmpeg_validator(location: str | None) -> tuple[bool, str]:
@@ -5101,6 +5225,7 @@ class MusicVaultWindow(QMainWindow):
             setup_docs_url=FFMPEG_SETUP_URL,
             allow_data_folder_change=allow_data_folder_change,
             create_shortcut_default=create_shortcut_default,
+            credential_changes_allowed=self._provider_work_allowed(),
             parent=self,
         )
         if self.config.get("authorized_use_acknowledged") is True:
@@ -5112,46 +5237,37 @@ class MusicVaultWindow(QMainWindow):
             allow_data_folder_change=False,
             create_shortcut_default=False,
         )
-        if wizard.exec() == QDialog.Accepted:
-            self.apply_onboarding_result(wizard.result_values())
+        try:
+            if wizard.exec() == QDialog.Accepted:
+                self.apply_onboarding_result(wizard.result_values())
+        finally:
+            wizard.api_key.setText("")
+            wizard.deleteLater()
 
-    def apply_onboarding_result(self, result: OnboardingResult) -> None:
-        previous_ffmpeg_location = str(
-            self.config.get("ffmpeg_location") or ""
-        ).strip()
-        self.config = sanitized_onboarding_config(self.config, result)
-        if (
-            str(self.config.get("ffmpeg_location") or "").strip()
-            != previous_ffmpeg_location
-        ):
-            self.invalidate_ffmpeg_discovery()
-        self.save_config()
-        imported_count: int | None = None
-
-        if result.api_key:
-            self.api_key_path().parent.mkdir(parents=True, exist_ok=True)
-            self.api_key_path().write_text(result.api_key, encoding="utf-8")
+    def apply_onboarding_result(
+        self, result: OnboardingResult, *, already_persisted: bool = False,
+    ) -> None:
+        if not already_persisted:
+            try:
+                selected = _persist_setup(self.config, result, self._current_runtime_policy(), self)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                QMessageBox.warning(
+                    self, "Setup not saved",
+                    "Check the selected folders and any new API key. No settings were changed.",
+                )
+                return
+            ffmpeg_changed = selected.get("ffmpeg_location") != self.config.get("ffmpeg_location")
+            self.config = selected
+            self._config_state = "primary"
+            if ffmpeg_changed:
+                self.invalidate_ffmpeg_discovery()
 
         if result.local_import_folder is not None:
-            try:
-                if not result.local_import_folder.is_dir():
-                    raise FileNotFoundError("The selected import folder is unavailable.")
-                count = import_folder(
-                    self.db,
-                    str(result.local_import_folder),
-                    ffprobe_path=self.import_ffprobe_path(),
-                )
-                imported_count = count
-                if count:
-                    self.invalidate_browser_data(BrowserInvalidationReason.IMPORT_FOLDER)
-                    self.refresh_current_view()
-                    self.wake_metadata_intelligence()
-            except (OSError, RuntimeError, ValueError) as exc:
-                QMessageBox.warning(
-                    self,
-                    "Local import not completed",
-                    sanitize_error_text(exc),
-                )
+            folder = str(result.local_import_folder)
+            QTimer.singleShot(
+                0, self,
+                lambda: self._start_library_scan(folder, wait_for_metadata=True),
+            )
 
         shortcut_ready = (
             self.create_desktop_shortcut(quiet=True)
@@ -5177,23 +5293,20 @@ class MusicVaultWindow(QMainWindow):
         if hasattr(self, "youtube_output"):
             self.youtube_output.setText(str(result.download_folder))
 
-        self.refresh_settings_status()
+        if hasattr(self, "settings_api_key"):
+            self.refresh_settings_status()
         self.write_app_status()
         setup_parts = [
-            (
-                f"Local import: {imported_count} file(s)"
-                if imported_count is not None
-                else "Local import: skipped"
-            ),
-            "YouTube API: ready"
-            if bool(self.read_saved_api_key())
+            "Local import: queued" if result.local_import_folder is not None else "Local import: skipped",
+            "YouTube API: key stored"
+            if self.youtube_key_stored()
             else "YouTube API: not configured",
             "FFmpeg: ready"
             if bool(
                 getattr(self, "_last_ffmpeg_discovery", None)
                 and self._last_ffmpeg_discovery.ready
             )
-            else "FFmpeg: not configured",
+            else "FFmpeg: not yet verified",
             (
                 "Shortcut: ready"
                 if shortcut_ready is True
@@ -5528,6 +5641,8 @@ class MusicVaultWindow(QMainWindow):
         self.metadata_intelligence_tasks.submit("discogs_connection", request)
 
     def wake_metadata_intelligence(self) -> None:
+        if getattr(self, "_library_scan", None) is not None:
+            return
         if not MusicVaultWindow._current_runtime_policy(
             self
         ).background_provider_work_allowed:
@@ -5603,6 +5718,8 @@ class MusicVaultWindow(QMainWindow):
         self.config["metadata_discogs_consent_version"] = DISCOGS_CONSENT_VERSION
 
     def start_existing_library_intelligence(self) -> None:
+        if MusicVaultWindow._wait_for_library_scan(self):
+            return
         if not self._provider_work_allowed():
             self._show_provider_deferred()
             return
@@ -5642,6 +5759,8 @@ class MusicVaultWindow(QMainWindow):
         self.refresh_metadata_intelligence_status()
 
     def open_metadata_intelligence_dashboard(self) -> None:
+        if MusicVaultWindow._wait_for_library_scan(self):
+            return
         from music_vault.ui.metadata_intelligence import MetadataIntelligenceDialog
 
         dialog = MetadataIntelligenceDialog(
@@ -5655,6 +5774,8 @@ class MusicVaultWindow(QMainWindow):
         dialog.exec()
 
     def resume_metadata_intelligence_job(self, job_id: str, job_kind: str) -> None:
+        if MusicVaultWindow._wait_for_library_scan(self):
+            return
         if not MusicVaultWindow._current_runtime_policy(
             self
         ).background_provider_work_allowed:
@@ -5696,52 +5817,48 @@ class MusicVaultWindow(QMainWindow):
         self.write_app_status()
 
     def save_settings_from_ui(self) -> None:
-        data_dir().mkdir(parents=True, exist_ok=True)
+        candidate = dict(self.config)
 
         runtime_policy = self._current_runtime_policy()
         provider_settings_deferred = runtime_policy.startup_provider_work_deferred
         persisted_intelligence_settings = normalize_metadata_intelligence_settings(
-            self.config
+            candidate
         )
-
-        api_key = self.settings_api_key.text().strip()
-
-        if api_key:
-            self.api_key_path().write_text(api_key, encoding="utf-8")
 
         download_folder = self.settings_download_folder.text().strip()
+        try:
+            destination = Path(download_folder or default_downloads_dir()).expanduser().resolve()
+            destination.mkdir(parents=True, exist_ok=True)
+        except (OSError, RuntimeError, ValueError):
+            QMessageBox.warning(
+                self, "Settings not saved", "Choose an accessible download folder.",
+            )
+            return
 
-        if not download_folder:
-            download_folder = str(default_downloads_dir())
-
-        Path(download_folder).mkdir(parents=True, exist_ok=True)
-
-        self.config["download_folder"] = str(Path(download_folder).resolve())
-        self.config["audio_quality"] = self.settings_quality.currentText()
-        self.config["download_quality_profile"] = normalize_download_quality_profile(
+        candidate["download_folder"] = str(destination)
+        candidate["audio_quality"] = self.settings_quality.currentText()
+        candidate["download_quality_profile"] = normalize_download_quality_profile(
             self.settings_download_quality_profile.currentData()
         )
-        self.config["compatibility_mp3_bitrate_kbps"] = (
+        candidate["compatibility_mp3_bitrate_kbps"] = (
             DEFAULT_COMPATIBILITY_MP3_BITRATE_KBPS
         )
         previous_ffmpeg_location = str(
-            self.config.get("ffmpeg_location") or ""
+            candidate.get("ffmpeg_location") or ""
         ).strip()
         ffmpeg_location = self.settings_ffmpeg_location.text().strip()
         if ffmpeg_location:
-            self.config["ffmpeg_location"] = ffmpeg_location
+            candidate["ffmpeg_location"] = ffmpeg_location
         else:
-            self.config.pop("ffmpeg_location", None)
-        if ffmpeg_location != previous_ffmpeg_location:
-            self.invalidate_ffmpeg_discovery()
+            candidate.pop("ffmpeg_location", None)
         if not provider_settings_deferred:
-            self.config["artist_image_fetch_enabled"] = bool(
+            candidate["artist_image_fetch_enabled"] = bool(
                 self.settings_artist_images_enabled.isChecked()
-                and self.config.get("artist_image_fetch_enabled") is True
+                and candidate.get("artist_image_fetch_enabled") is True
             )
         party_settings = normalize_party_mode_settings(
             {
-                "party_mode_config_version": self.config.get(
+                "party_mode_config_version": candidate.get(
                     "party_mode_config_version"
                 ),
                 "party_mode_preset": party_preset_value(
@@ -5765,11 +5882,13 @@ class MusicVaultWindow(QMainWindow):
                 ),
             }
         )
-        self.config.update(party_settings)
-        consent_version = int(
-            normalize_lyrics_settings(self.config)["lyrics_lookup_consent_version"]
+        candidate.update(party_settings)
+        existing_lyrics = normalize_lyrics_settings(candidate)
+        consent_version = int(existing_lyrics["lyrics_lookup_consent_version"])
+        online_enabled = (
+            existing_lyrics["lyrics_online_lookup_enabled"]
+            if provider_settings_deferred else bool(self.settings_lyrics_online.isChecked())
         )
-        online_enabled = bool(self.settings_lyrics_online.isChecked())
         if online_enabled and consent_version < LYRICS_CONSENT_VERSION:
             online_enabled = False
             self.settings_lyrics_online.setChecked(False)
@@ -5783,10 +5902,10 @@ class MusicVaultWindow(QMainWindow):
                 "lyrics_cache_schema_version": LYRICS_CACHE_SCHEMA_VERSION,
             }
         )
-        self.config.update(lyrics_settings)
+        candidate.update(lyrics_settings)
         intelligence_enabled = self.settings_metadata_intelligence.isChecked()
         consent_version = int(
-            self.config.get("metadata_intelligence_consent_version") or 0
+            candidate.get("metadata_intelligence_consent_version") or 0
         )
         if (
             intelligence_enabled
@@ -5807,14 +5926,18 @@ class MusicVaultWindow(QMainWindow):
                 intelligence_enabled
                 and self.settings_metadata_discogs.isChecked()
                 and runtime_policy.secrets_allowed
-                and self.discogs_token_store.configured()
-                and int(self.config.get("metadata_discogs_consent_version") or 0)
+                and self.discogs_token_store.stored()
+                and int(candidate.get("metadata_discogs_consent_version") or 0)
                 >= DISCOGS_CONSENT_VERSION
             )
         writeback_enabled = bool(
             intelligence_enabled and self.settings_metadata_writeback.isChecked()
         )
-        if writeback_enabled and self.config.get("metadata_writeback_enabled") is not True:
+        if (
+            not provider_settings_deferred
+            and writeback_enabled
+            and candidate.get("metadata_writeback_enabled") is not True
+        ):
             answer = QMessageBox.question(
                 self,
                 "Enable automatic text-tag writeback?",
@@ -5849,13 +5972,28 @@ class MusicVaultWindow(QMainWindow):
                     and self.settings_metadata_scan_existing.isChecked()
                 ),
                 "metadata_intelligence_consent_version": consent_version,
-                "metadata_discogs_consent_version": self.config.get(
+                "metadata_discogs_consent_version": candidate.get(
                     "metadata_discogs_consent_version", 0
                 ),
             }
         )
-        self.config.update(intelligence_settings)
-        self.save_config()
+        if provider_settings_deferred:
+            intelligence_settings = persisted_intelligence_settings
+        candidate.update(intelligence_settings)
+        try:
+            write_config(
+                self.config_file_path(), candidate, repair=self._config_state == "recovered",
+            )
+        except (OSError, ValueError, TypeError, RecursionError):
+            QMessageBox.warning(
+                self, "Settings not saved",
+                "Check the existing settings file and access to the data folder.",
+            )
+            return
+        self.config = candidate
+        self._config_state = "primary"
+        if ffmpeg_location != previous_ffmpeg_location:
+            self.invalidate_ffmpeg_discovery()
 
         if self.party_mode_window is not None:
             self.party_mode_window.apply_settings(
@@ -5865,7 +6003,7 @@ class MusicVaultWindow(QMainWindow):
             )
 
         if hasattr(self, "youtube_output"):
-            self.youtube_output.setText(self.config["download_folder"])
+            self.youtube_output.setText(candidate["download_folder"])
 
         self.refresh_settings_status()
         self.write_app_status()
@@ -5991,61 +6129,66 @@ class MusicVaultWindow(QMainWindow):
         )
 
 
+    def _refresh_health_display(self) -> None:
+        """Never overwrite draft settings when a background probe completes."""
+        publisher = self.status_publisher
+        if publisher.ffmpeg is not None:
+            self._last_ffmpeg_discovery = publisher.ffmpeg
+        if not hasattr(self, "ffmpeg_status"):
+            return
+        status = publisher.snapshot
+        parts = ["Local library: Ready. Playback does not require YouTube or an API key."]
+        if status.files_pending:
+            parts.append("Checking local file availability…")
+        elif status.missing is None:
+            parts.append("File availability unavailable. Check connected drives.")
+        else:
+            parts.append(f"Missing files: {status.missing}  ·  Last checked {status.files_checked_at}")
+        if status.browser_albums is not None:
+            parts.append(
+                f"Browse: {status.browser_albums} album cards · {status.browser_artists} artist cards. "
+                "App Status also counts distinct non-empty text labels separately."
+            )
+        if status.tools_pending:
+            parts.append("Checking optional sync tools…")
+        else:
+            ffmpeg = publisher.ffmpeg
+            if ffmpeg is not None and ffmpeg.ready:
+                parts.append(f"FFmpeg and ffprobe: Ready ({ffmpeg.source})\n{ffmpeg.bin_dir}")
+            else:
+                parts.append("FFmpeg and ffprobe: Not ready. Check the configured tool folder.")
+            components = status.acquisition.public_summary()
+            parts.append(
+                "Acquisition components: Ready (network success not yet verified)"
+                if status.acquisition.ready else
+                "Acquisition components: Not ready — " + str(components["error_code"])
+            )
+            parts.append(
+                "yt-dlp " + str(components["extractor_version"] or "missing")
+                + " • EJS " + str(components["solver_version"] or "missing")
+                + " • Deno " + str(components["runtime_version"] or "missing")
+            )
+        if getattr(self, "_audio_device_description", None):
+            parts.append(f"Audio Output: Following system default ({self._audio_device_description})")
+        if publisher.failed:
+            parts.append("App Status could not be saved. Local playback is unaffected.")
+        self.ffmpeg_status.setText("\n".join(parts))
+
     def refresh_settings_status(self) -> None:
-        api_ready = bool(self.read_saved_api_key())
-
-        if api_ready:
-            self.api_key_status.setText("YouTube API Key: Found")
-            self.api_status_card.value_label.setText("Key found")
-        else:
-            self.api_key_status.setText("YouTube API Key: Missing")
-            self.api_status_card.value_label.setText("Missing")
-
-        ffmpeg_bin = self.find_ffmpeg_bin()
-        ffmpeg = getattr(self, "_last_ffmpeg_discovery", None)
-        acquisition = acquisition_readiness()
-
-        if ffmpeg_bin:
-            self.ffmpeg_status.setText(
-                "FFmpeg and ffprobe: Ready"
-                + (f" ({ffmpeg.source})" if ffmpeg is not None else "")
-                + f"\n{ffmpeg_bin}"
-            )
-        else:
-            self.ffmpeg_status.setText(
-                "FFmpeg and ffprobe: Not ready. Local playback/import remains available.\n"
-                + (
-                    ffmpeg.error
-                    if ffmpeg is not None and ffmpeg.error
-                    else "Configure both tools before using conversion features."
-                )
-            )
-
-        components = acquisition.public_summary()
-        acquisition_line = (
-            "Acquisition components: Ready (network success not yet verified)"
-            if acquisition.ready else
-            "Acquisition components: Not ready — " + str(components["error_code"])
+        api_ready = self.youtube_key_stored()
+        self.api_status_card.value_label.setText("Key found" if api_ready else "Missing")
+        download_folder = Path(self.config.get("download_folder") or default_downloads_dir())
+        if not hasattr(self, "api_key_status"):
+            return
+        self.download_folder_card.value_label.setText(
+            "Ready" if download_folder.exists() else "Not Made"
         )
-        self.ffmpeg_status.setText(
-            self.ffmpeg_status.text() + "\n\n" + acquisition_line
-            + "\nyt-dlp " + str(components["extractor_version"] or "missing")
-            + " • EJS " + str(components["solver_version"] or "missing")
-            + " • Deno " + str(components["runtime_version"] or "missing")
-            + "\nLocal playback does not require YouTube or an API key."
+        self.api_key_status.setText(
+            "YouTube API Key: Configured" if api_ready else
+            "YouTube API Key: Deferred" if not self._provider_work_allowed() else
+            "YouTube API Key: Missing"
         )
-
-        download_folder = Path(
-            self.config.get(
-                "download_folder",
-                str(default_downloads_dir())
-            )
-        )
-
-        if download_folder.exists():
-            self.download_folder_card.value_label.setText("Ready")
-        else:
-            self.download_folder_card.value_label.setText("Not Made")
+        self._refresh_health_display()
 
         db_path = getattr(self.db, "db_path", database_path())
         self.db_status.setText(f"Database: {Path(db_path).resolve()}")
@@ -6086,6 +6229,10 @@ class MusicVaultWindow(QMainWindow):
                 f"Unknown: {quality_summary.get('unknown', 0)}"
             )
 
+        if self._config_state == "recovered":
+            config_lines.insert(0, "Recovered settings from the last valid copy. Online features are off. Save Settings to repair the configuration.")
+        elif self._config_state == "damaged":
+            config_lines.insert(0, "Settings are unreadable. The original file was preserved. Repair it before saving.")
         self.config_status.setText(chr(10).join(config_lines))
 
         if hasattr(self, "source_maintenance_status"):
@@ -6146,8 +6293,6 @@ class MusicVaultWindow(QMainWindow):
                 str(self.config.get("ffmpeg_location") or "")
             )
 
-        if hasattr(self, "settings_api_key") and not self.settings_api_key.text().strip():
-            self.settings_api_key.setText(self.read_saved_api_key())
 
         if hasattr(self, "settings_artist_images_enabled"):
             previous = self.settings_artist_images_enabled.blockSignals(True)
@@ -6278,8 +6423,14 @@ class MusicVaultWindow(QMainWindow):
         if not self._dark_title_bar_attempted:
             self._dark_title_bar_attempted = True
             self._dark_title_bar_applied = apply_dark_title_bar(self)
+            # First library frame precedes optional, network-free diagnostics.
+            QTimer.singleShot(100, self.status_publisher, self.status_publisher.start)
 
     def closeEvent(self, event) -> None:
+        if getattr(self, "_library_scan", None) is not None:
+            self.cancel_library_scan(close_when_finished=True)
+            event.ignore()
+            return
         controller = getattr(self, "sync_center_controller", None)
         worker = getattr(controller, "worker", None)
         if worker is not None and worker.isRunning():
@@ -6301,9 +6452,20 @@ class MusicVaultWindow(QMainWindow):
             QTimer.singleShot(100, self.close)
             return
         self._recovery.close()
+        self.metadata_intelligence_tasks.close()
         history = getattr(self, "listening_history", None)
         if history is not None:
-            history.accepted_close()
+            saved = history.accepted_close()
+            if not saved and getattr(getattr(history, "observer", None), "pending_count", 0):
+                # Let a finishing metadata transaction release SQLite without
+                # holding the UI in a blocking retry. Never trap the user on exit.
+                now = time.monotonic()
+                if not hasattr(self, "_history_exit_deadline"):
+                    self._history_exit_deadline = now + 5.0
+                if now < self._history_exit_deadline:
+                    event.ignore()
+                    QTimer.singleShot(100, self, self.close)
+                    return
         if self.party_mode_window is not None:
             try:
                 self.party_mode_window.shutdown()
@@ -6311,7 +6473,8 @@ class MusicVaultWindow(QMainWindow):
                 pass
         self._shutdown_party_audio_thread()
         self.flush_pending_volume_save()
-        self.metadata_intelligence_tasks.close()
+        self.listening.close_search()
+        self.status_publisher.close()
         self.browser_summary_loader.close()
         self.thumbnail_cache.close()
         self.artist_image_service.shutdown()
@@ -6322,13 +6485,32 @@ class MusicVaultWindow(QMainWindow):
         return result.yt_dlp_location if result.ready else None
 
 
-def _load_first_run_config() -> dict:
-    path = config_path()
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else {}
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return {}
+def _load_first_run_config() -> dict | None:
+    values, state = read_config(config_path())
+    if state in {"recovered", "damaged"}:
+        return None  # Never run blank-library setup over an unreadable configuration.
+    return values or {}
+
+
+def _persist_setup(
+    existing: dict, result: OnboardingResult, policy: RuntimePolicy, parent=None,
+) -> dict:
+    if result.api_key:
+        if not result.authorized_use_acknowledged:
+            raise ValueError("Confirm authorized use before configuring synchronization.")
+        key = validate_youtube_key(result.api_key, policy)
+    selected = sanitized_onboarding_config(existing, result)
+    selected.update(normalize_party_mode_settings(selected))
+    write_config(config_path(), selected)
+    if result.api_key:
+        try:
+            write_credential(youtube_api_key_path(), key, policy)
+        except (ValueError, OSError):
+            QMessageBox.warning(
+                parent, "YouTube key not saved",
+                "Setup was saved, but the API key was not changed. Retry with Save Key in Settings.",
+            )
+    return selected
 
 
 def _first_run_ffmpeg_validator(location: str | None) -> tuple[bool, str]:
@@ -6346,6 +6528,8 @@ def _first_run_ffmpeg_validator(location: str | None) -> tuple[bool, str]:
 def prepare_first_run(_app: QApplication) -> tuple[bool, OnboardingResult | None]:
     """Collect blank-runtime choices before MusicVaultDB can create a database."""
     config = _load_first_run_config()
+    if config is None or config.get("onboarding_completed") is True:
+        return True, None
     evidence = inspect_runtime_evidence(
         config_file=config_path(),
         database_file=database_path(),
@@ -6355,6 +6539,7 @@ def prepare_first_run(_app: QApplication) -> tuple[bool, OnboardingResult | None
     if not should_show_first_run(config, evidence):
         return True, None
 
+    policy = RuntimePolicy.from_environment()
     portable = portable_root()
     ffmpeg = discover_ffmpeg(
         configured_location=str(config.get("ffmpeg_location") or "").strip() or None,
@@ -6375,11 +6560,21 @@ def prepare_first_run(_app: QApplication) -> tuple[bool, OnboardingResult | None
         setup_docs_url=FFMPEG_SETUP_URL,
         allow_data_folder_change=portable is not None,
         create_shortcut_default=portable is not None,
+        credential_changes_allowed=policy.background_provider_work_allowed,
     )
     if wizard.exec() != QDialog.Accepted:
         return False, None
 
     result = wizard.result_values()
+    if result.api_key:
+        try:
+            validate_youtube_key(result.api_key, policy)
+        except ValueError:
+            QMessageBox.warning(
+                None, "Setup not saved",
+                "Check the new YouTube API key, or skip sync and configure it later in Settings.",
+            )
+            return False, None
     configured = configure_data_dir(
         result.data_folder,
         persist=portable is not None,
@@ -6395,18 +6590,12 @@ def prepare_first_run(_app: QApplication) -> tuple[bool, OnboardingResult | None
         return False, None
 
     try:
-        selected_config = sanitized_onboarding_config(config, result)
-        config_file = config_path()
-        config_file.parent.mkdir(parents=True, exist_ok=True)
-        config_file.write_text(
-            json.dumps(config_for_persistence(selected_config), indent=2),
-            encoding="utf-8",
-        )
-        if result.api_key:
-            key_file = youtube_api_key_path()
-            key_file.parent.mkdir(parents=True, exist_ok=True)
-            key_file.write_text(result.api_key, encoding="utf-8")
-    except OSError:
+        # A portable user may have selected a different, already configured root.
+        destination = _load_first_run_config()
+        if destination is None:
+            raise ValueError("Selected configuration needs repair.")
+        _persist_setup(destination, result, policy)
+    except (OSError, RuntimeError, TypeError, ValueError):
         QMessageBox.critical(
             None,
             "Music Vault setup unavailable",
@@ -6427,9 +6616,13 @@ def main() -> None:
             return
         window = MusicVaultWindow()
         if onboarding_result is not None:
-            window.apply_onboarding_result(onboarding_result)
+            window.apply_onboarding_result(onboarding_result, already_persisted=True)
+            onboarding_result = None
         window.show()
-        schedule_ui_review(window, app)
+        if os.environ.get("MUSIC_VAULT_UI_REVIEW", "").strip():
+            from music_vault.ui.review import schedule_ui_review
+
+            schedule_ui_review(window, app)
         sys.exit(app.exec())
     finally:
         if acceptance_network is not None:

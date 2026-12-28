@@ -165,7 +165,18 @@ class ListeningStore:
                     AND excluded.started_at=listening_events.started_at
             """, tuple(record[key] for key in keys)).rowcount > 0
 
-        return self._write(change)
+        # A background import may hold the writer lock. Playback observations
+        # already have a bounded retry queue, so never block a GUI tick for the
+        # application's general 5-second timeout. Restore the caller's setting
+        # on success, busy, rollback or validation failure.
+        timeout = self.conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            if timeout > 12:
+                self.conn.execute("PRAGMA busy_timeout=12")
+            return self._write(change)
+        finally:
+            if timeout > 12:
+                self.conn.execute(f"PRAGMA busy_timeout={int(timeout)}")
 
     def history_page(self, *, limit=100, before=None, run_id=None) -> list[dict]:
         parameters = []

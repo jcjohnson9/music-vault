@@ -240,6 +240,43 @@ def test_browsing_and_ignored_close_do_not_create_or_finish_event_accepted_close
     assert len(writes) == count
 
 
+def test_writer_retry_drains_without_position_or_playback_ticks(qapp, tmp_path):
+    host = QObject()
+    host.player = FakePlayer()
+    host.current_track_id = 1
+    clock = [0.0]
+    written = []
+
+    class Store:
+        blocked = True
+
+        def save_event(self, record):
+            if self.blocked:
+                raise OSError("Busy")
+            written.append(record)
+            return True
+
+    store = Store()
+    bridge = ListeningHistoryBridge(host, store, monotonic=lambda: clock[0])
+    row = {"id": 1, "path": str(tmp_path / "synthetic.wav")}
+    bridge.prepare_track(row)
+    host.player.url = QUrl.fromLocalFile(row["path"])
+    host.player.state = QMediaPlayer.PlaybackState.PlayingState
+    host.player.status = QMediaPlayer.MediaStatus.BufferedMedia
+    host.player.playbackStateChanged.emit(host.player.state)
+    clock[0] = 1
+    host.player.position_value = 1000
+    host.player.positionChanged.emit(1000)
+    assert bridge._retry.isActive() and not written
+    store.blocked = False
+    bridge._retry_pending()
+    assert not bridge._retry.isActive()
+    assert len(written) == 1
+    assert bridge.accepted_close()
+    assert written[-1]["event_id"] == written[0]["event_id"]
+    assert written[-1]["end_reason"] == "app_closed"
+
+
 def test_coarse_changed_signal_fires_only_after_commit_and_degraded_is_local(qapp, tmp_path):
     host = QObject()
     host.player = FakePlayer()

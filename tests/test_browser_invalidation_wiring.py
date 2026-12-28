@@ -9,16 +9,19 @@ from music_vault.core.library_browser import BrowserInvalidationPlan
 
 def test_real_library_mutations_are_wired_to_browser_invalidation():
     expected = {
-        "import_music_folder": "BrowserInvalidationReason.IMPORT_FOLDER",
+        "_library_scan_finished": "BrowserInvalidationReason.IMPORT_FOLDER",
         "youtube_sync_finished": "BrowserInvalidationReason.YOUTUBE_IMPORT",
         "metadata_change_applied": "BrowserInvalidationReason.FUTURE_METADATA",
         "remove_missing_tracks": "BrowserInvalidationReason.REMOVE_MISSING",
-        "refresh_artwork": "BrowserInvalidationReason.ARTWORK_REFRESH",
     }
     for method_name, reason in expected.items():
         source = inspect.getsource(getattr(MusicVaultWindow, method_name))
         assert "invalidate_browser_data" in source, method_name
         assert reason in source, method_name
+    completion = inspect.getsource(MusicVaultWindow._library_scan_finished)
+    assert "BrowserInvalidationReason.ARTWORK_REFRESH" in completion
+    for entry in (MusicVaultWindow.import_music_folder, MusicVaultWindow.refresh_artwork):
+        assert "_start_library_scan" in inspect.getsource(entry)
 
 
 def test_playback_queue_volume_and_status_do_not_invalidate_browser_summaries():

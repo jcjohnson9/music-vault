@@ -1891,6 +1891,12 @@ class SyncCenterController(QObject):
         self._start_batch(None)
 
     def _start_batch(self, source_ids: tuple[int, ...] | None) -> None:
+        if getattr(self.dialog_parent, "_library_scan", None) is not None:
+            QMessageBox.information(
+                self.dialog_parent, "Local file scan in progress",
+                "Wait for the scan to finish or cancel it before syncing.",
+            )
+            return
         if self._batch_running():
             QMessageBox.information(self.dialog_parent, "Synchronization active", "A synchronization batch is already running.")
             return

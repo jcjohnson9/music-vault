@@ -534,6 +534,7 @@ def test_batch11_settings_profile_is_honest_persistent_and_non_destructive(
 ) -> None:
     fixture = isolated_ui_window
     window = fixture.window
+    window.pages.setCurrentWidget(window.settings_page)
     combo = window.settings_download_quality_profile
     labels = [combo.itemText(index) for index in range(combo.count())]
     assert labels == [
@@ -998,6 +999,7 @@ def test_disabling_during_artist_refresh_restores_ready_state_and_status(
     qapp,
 ):
     window = isolated_ui_window.window
+    window._ensure_page(2)
     window.show_artist_browser()
     _wait_for_browser_rows(qapp, window.artist_browser_model)
     key = next(
@@ -1139,6 +1141,7 @@ def test_accepted_artist_photo_consent_persists_without_credentials(
         (fixture.root / "data" / "music_vault_config.json").read_text(encoding="utf-8")
     )
     assert saved["artist_image_fetch_enabled"] is True
+    window.pages.setCurrentWidget(window.settings_page)
     assert window.settings_artist_images_enabled.isChecked()
     assert not any("api_key" in key.casefold() for key in saved)
     assert not (fixture.root / "data" / "youtube_api_key.txt").exists()
@@ -1171,6 +1174,7 @@ def test_deferred_settings_save_preserves_provider_opt_ins(
             "metadata_fill_missing_artwork_enabled": True,
         }
     )
+    window.pages.setCurrentWidget(window.settings_page)
     window.settings_metadata_intelligence.setChecked(True)
     window.settings_metadata_discogs.setChecked(False)
     window.settings_metadata_artwork.setChecked(False)

@@ -89,6 +89,7 @@ def _construct_window_without_token_read(
     monkeypatch.setattr(app_module, "apply_dark_title_bar", lambda _window: False)
 
     window = app_module.MusicVaultWindow()
+    window.pages.setCurrentWidget(window.settings_page)
     qapp.processEvents()
     return window, paths, clear_icon_cache
 

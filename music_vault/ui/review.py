@@ -3254,6 +3254,7 @@ def validate_batch10_3_review_behaviors(
     if schema_version != CURRENT_SCHEMA_VERSION:
         raise ReviewPlanError("Batch 10.3 smoke requires the current schema.")
 
+    window._ensure_page(2)  # Exercise the same lazy Settings surface as navigation.
     playback_before = _batch10_playback_snapshot(window)
     media_players_before = tuple(window.findChildren(QMediaPlayer))
 
@@ -5629,6 +5630,10 @@ class UIReviewController(QObject):
             ):
                 _install_review_network_guard()
             self.runtime_checks = validate_review_runtime(self.plan)
+            ensure_page = getattr(self.window, "_ensure_page", None)
+            if callable(ensure_page):
+                ensure_page(1)
+                ensure_page(2)
             if any(scene in METADATA_REVIEW_SCENES for scene in self.plan.scenes):
                 self.runtime_checks["metadata_behaviors"] = validate_metadata_review_behaviors(
                     self.window,
