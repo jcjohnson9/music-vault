@@ -214,13 +214,18 @@ Ambiguous fields are not written. Source upload date is not written as release
 date. Unsupported formats report no write rather than claiming success.
 Discogs artwork is excluded from automatic media-file embedding.
 
-## Gap-only artwork
+## Display artwork and source evidence
 
-A true artwork gap means no reference, a missing/corrupt referenced file, or an
-explicit Music Vault placeholder. Music Vault never automatically replaces
-valid embedded artwork, YouTube artwork already in use, Cover Art Archive
-artwork, manual artwork, confirmed/locked artwork, or any valid existing
-`cover_path`.
+An embedded-art rescan reads local files; it is not a catalogue search. A
+video thumbnail is useful source evidence, not proof of the release's front
+cover. Keep that original available when choosing different display art.
+Manual, locked and confirmed choices take priority, even when an external
+drive is disconnected.
+
+Filling a genuine gap and upgrading a valid source thumbnail are different
+decisions. Neither a stored catalogue ID nor a matching album name is proof
+that the current edition was accepted. A front-cover change must be
+reviewable and reversible independently of the release metadata.
 
 Only a validated front image from the accepted release is eligible. Image URLs
 and redirects stay on approved HTTPS hosts; encoded bytes, MIME type, format,
