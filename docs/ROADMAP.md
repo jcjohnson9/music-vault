@@ -26,6 +26,16 @@ Keep the existing search and navigation, editable queue, Windows media controls,
 favorites and history as the foundation. Review the actual moving Party Mode
 alternatives before choosing a final visual direction.
 
+### Responsiveness acceptance criteria
+
+Time the normal packaged app in disposable, offline libraries. Separate the
+first launch from ten repeat launches, report status readiness separately,
+and target a responsive window under 800 ms median with 342 tracks and
+1,100 ms with 5,000. Search should accept typing within 100 ms even when
+its index is cold. File scans and optional sync tools must not gate local
+listening. Keep full acquisition checks at use time and show pending health
+as pending, never as zero missing files or a successful provider test.
+
 The old Batch 12 export was proposed, never implemented;
 the numbered future sections are advisory history, not an active execution
 sequence. Bulk personal-library corrections, destructive cleanup, new
