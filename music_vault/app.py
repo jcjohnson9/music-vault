@@ -90,6 +90,7 @@ from music_vault.core.acceptance_network import (
 _BOOTSTRAP_ACCEPTANCE_NETWORK_GUARD = install_acceptance_network_guard()
 
 from music_vault.core.db import MusicVaultDB
+from music_vault.core.source_download_folders import SourceDownloadFolders
 from music_vault.core.desktop_shortcut import create_or_update_desktop_shortcut
 from music_vault.core.ffmpeg import FFmpegDiscoveryResult, discover_ffmpeg
 from music_vault.core.acquisition_runtime import acquisition_readiness
@@ -1533,6 +1534,7 @@ class MusicVaultWindow(QMainWindow):
             orchestrator_factory=self.create_multi_source_orchestrator,
             playlist_provider=self.db.list_playlists,
             playlist_creator=self.db.create_playlist,
+            download_folder_provider=self.saved_source_download_folder,
             dialog_parent=self,
         )
         self.sync_center_controller.sources_changed.connect(
@@ -1585,6 +1587,15 @@ class MusicVaultWindow(QMainWindow):
             self.sync_center.sync_selected_button.setEnabled(False)
 
         return page
+
+    def saved_source_download_folder(self, source) -> str | None:
+        try:
+            folder = SourceDownloadFolders(
+                self.db, self.config.get("download_folder") or default_downloads_dir()
+            ).get(source)
+            return str(folder) if folder is not None else None
+        except (OSError, ValueError):
+            return "Unavailable — check the download folder in Settings"
 
     def create_multi_source_orchestrator(self, progress, transition):
         """Create a worker-thread-owned database/service/orchestrator graph."""
@@ -4479,6 +4490,8 @@ class MusicVaultWindow(QMainWindow):
         except Exception:
             favorite_action = None
         menu.addSeparator()
+        show_folder_action = menu.addAction("Show in Folder")
+        show_folder_action.setIcon(ui_icon("folder", 18))
         edit_metadata_action = menu.addAction("Edit Metadata")
         edit_metadata_action.setIcon(ui_icon("metadata", 18))
 
@@ -4492,8 +4505,40 @@ class MusicVaultWindow(QMainWindow):
             self.add_selected_to_playlist()
         elif action == edit_metadata_action:
             self.open_metadata_editor()
+        elif action == show_folder_action:
+            self.show_track_in_folder(track_id)
         elif favorite_action is not None and action == favorite_action:
             self.listening_library.toggle_favorite(track_id)
+
+    def show_track_in_folder(self, track_id: int | None) -> None:
+        """Open the stored track's containing folder without moving or playing it."""
+        if track_id is None:
+            return
+        try:
+            track = self.db.get_track(track_id)
+            if track is None or not track["path"]:
+                self.statusBar().showMessage("This song no longer has a file location.", 5000)
+                return
+            path = Path(track["path"]).expanduser()
+            # Imported media paths are absolute. Never guess a location from CWD.
+            if not path.is_absolute() or path.is_dir():
+                self.statusBar().showMessage("This song has an invalid file location.", 5000)
+                return
+            folder = path.parent
+            if not folder.is_dir():
+                self.statusBar().showMessage("This song's folder is missing or unavailable.", 5000)
+                return
+            file_exists = path.is_file()
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+                self.statusBar().showMessage("Could not open this song's folder.", 5000)
+                return
+            self.statusBar().showMessage(
+                "Opened song folder." if file_exists
+                else "Opened song folder, but the song file is missing or unavailable.",
+                5000,
+            )
+        except (OSError, RuntimeError, ValueError):
+            self.statusBar().showMessage("Could not open this song's folder.", 5000)
 
     def visible_track_rows(self) -> list[int]:
         return list(range(self.library_table.visible_track_count()))
