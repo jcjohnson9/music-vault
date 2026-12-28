@@ -242,6 +242,17 @@ def _front_artwork(
     return None
 
 
+def accepted_release_front(
+    payload: Mapping[str, Any], *, release_id: str, master_id: str | None,
+) -> ProviderArtworkCandidate | None:
+    """Recover a front for one exact edition, without searching or matching."""
+    identity = _bounded_id(release_id, "release")
+    if (_clean(payload.get("id")) != identity
+            or _clean(payload.get("master_id")) != master_id):
+        raise DiscogsProviderError("discogs_artwork_release_mismatch")
+    return _front_artwork(payload, identity, f"https://www.discogs.com/release/{identity}")
+
+
 def _track_score(
     query: ProviderQuery,
     track: Mapping[str, Any],

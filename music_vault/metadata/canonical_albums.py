@@ -5,7 +5,6 @@ import sqlite3
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 
@@ -1291,11 +1290,11 @@ def upsert_track_canonical_album(
     return candidate_album_id
 
 
-def representative_album_covers(
+def album_cover_choices(
     conn: sqlite3.Connection,
     canonical_album_ids: Iterable[int] | None = None,
-) -> dict[int, str]:
-    """Choose representative covers for many albums with one database query."""
+) -> dict[int, tuple[str, ...]]:
+    """One query, zero image reads. Validate candidates only for visible cards."""
 
     conn.row_factory = sqlite3.Row
     ids = list(dict.fromkeys(int(value) for value in (canonical_album_ids or ())))
@@ -1309,27 +1308,36 @@ def representative_album_covers(
     rows = conn.execute(
         f"""
         SELECT membership.canonical_album_id, t.id, t.cover_path,
-               field.provenance, field.is_manual, field.is_locked
+               field.provenance, field.is_manual, field.is_locked,
+               source.value AS fallback
         FROM {TRACK_ALBUM_MEMBERSHIPS_TABLE} membership
         JOIN tracks t ON t.id=membership.track_id
         LEFT JOIN track_metadata_fields field
           ON field.track_id=t.id AND field.field_name='artwork'
+        LEFT JOIN track_metadata_observations source
+          ON source.track_id=t.id AND source.field_name='artwork'
+         AND source.value <> t.cover_path AND NULLIF(TRIM(source.value),'') IS NOT NULL
+         AND (source.provider='embedded' OR (
+              source.provider IN ('youtube','youtube_thumbnail') AND t.source_kind='youtube'
+              AND NULLIF(source.provider_reference,'')=NULLIF(t.source_video_id,'')))
         WHERE NULLIF(TRIM(t.cover_path), '') IS NOT NULL
           {identity_filter}
-        ORDER BY membership.canonical_album_id, t.id
+        ORDER BY membership.canonical_album_id, t.id, source.provider!='embedded',
+                 source.observed_at DESC, source.id DESC
         """,
         ids,
     ).fetchall()
 
     def priority(row: Mapping[str, Any]) -> tuple[int, int]:
         provenance = _display(row["provenance"]).casefold()
-        if bool(row["is_manual"]) or bool(row["is_locked"]):
+        if (bool(row["is_manual"]) or bool(row["is_locked"]) or provenance == "manual"
+                or provenance.endswith("_confirmed")):
             rank = 0
-        elif provenance in {"manual", "embedded", "local", "musicbrainz_confirmed"}:
+        elif provenance in {"embedded", "local"}:
             rank = 1
         elif "discogs" in provenance:
             rank = 2
-        elif provenance in {"cover_art_archive", "coverartarchive", "musicbrainz"}:
+        elif provenance.startswith(("cover_art_archive", "coverartarchive", "musicbrainz")):
             rank = 3
         elif "youtube" in provenance:
             rank = 4
@@ -1339,12 +1347,33 @@ def representative_album_covers(
 
     grouped: dict[int, list[sqlite3.Row]] = {}
     for row in rows:
-        if Path(str(row["cover_path"])).expanduser().is_file():
-            grouped.setdefault(int(row["canonical_album_id"]), []).append(row)
-    return {
-        album_id: str(min(candidates, key=priority)["cover_path"])
-        for album_id, candidates in grouped.items()
-    }
+        grouped.setdefault(int(row["canonical_album_id"]), []).append(row)
+    choices = {}
+    for album_id, candidates in grouped.items():
+        order = sorted(candidates, key=priority)
+        paths = dict.fromkeys(str(row["cover_path"]) for row in order)
+        paths.update(dict.fromkeys(str(row["fallback"]) for row in order if row["fallback"]))
+        choices[album_id] = tuple(paths)
+    return choices
+
+
+def representative_album_covers(
+    conn: sqlite3.Connection,
+    canonical_album_ids: Iterable[int] | None = None,
+) -> dict[int, str]:
+    """Explicit lookup for callers that need the first genuinely decodable image."""
+    from .display_decoder import read_artwork
+
+    covers = {}
+    valid = {}
+    for album_id, choices in album_cover_choices(conn, canonical_album_ids).items():
+        for path in choices:
+            if path not in valid:
+                valid[path] = not read_artwork(path, 64).isNull()
+            if valid[path]:
+                covers[album_id] = path
+                break
+    return covers
 
 
 def representative_album_cover(
@@ -1395,6 +1424,7 @@ __all__ = [
     "create_canonical_media_schema",
     "is_uncatalogued_album",
     "normalize_album_identity",
+    "album_cover_choices",
     "representative_album_cover",
     "representative_album_covers",
     "required_canonical_media_indexes",

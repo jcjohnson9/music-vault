@@ -7,7 +7,7 @@ import unicodedata
 from typing import Iterable, Mapping
 
 from PySide6.QtCore import (
-    QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex,
+    QAbstractTableModel, QEvent, QItemSelection, QItemSelectionModel, QModelIndex,
     QSize, QSortFilterProxyModel, QTimer, Qt, Signal,
 )
 from PySide6.QtGui import QColor, QFont, QIcon
@@ -43,6 +43,7 @@ class TrackRow:
     album: str = ""
     year: str = ""
     cover_path: str | None = None
+    cover_alternatives: tuple[str, ...] = ()
 
     @classmethod
     def from_record(cls, record: TrackRow | Mapping) -> TrackRow:
@@ -63,6 +64,7 @@ class TrackRow:
             int(record["id"]), str(title or "Untitled"),
             str(value("artist") or ""), str(value("album") or ""),
             str(value("year") or ""), str(cover) if cover else None,
+            tuple(value("cover_alternatives") or ()),
         )
 
 
@@ -426,10 +428,11 @@ class TrackTableView(QTableView):
         dpr = round(float(self.devicePixelRatioF()), 2)
         for track_id in track_ids:
             track = self.track_model.track_for_id(track_id)
-            if track is None or not track.cover_path:
+            if track is None or not (track.cover_path or track.cover_alternatives):
                 continue
+            source = track.cover_path or track.cover_alternatives[0]
             previous = self._thumbnail_bindings.get(track_id)
-            if previous is not None and previous[:2] == (track.cover_path, dpr):
+            if previous is not None and previous[:2] == (source, dpr):
                 # A binding is not ownership: another browser can evict or
                 # invalidate this shared-cache entry while the table is hidden.
                 if self._cache.peek(previous[2]) is not None or previous[2] in self._thumbnail_failures:
@@ -437,8 +440,9 @@ class TrackTableView(QTableView):
             # The cache coalesces in-flight requests, including an invalidated
             # same-path decode. Only visibility/layout events request work;
             # painting and decode callbacks never schedule retry loops.
-            key = self._cache.request(track.cover_path, TrackDelegate.ART_SIZE, dpr, generation=generation)
-            self._thumbnail_bindings[track_id] = (track.cover_path, dpr, key)
+            fallback = {"alternatives": track.cover_alternatives} if track.cover_alternatives else {}
+            key = self._cache.request(source, TrackDelegate.ART_SIZE, dpr, generation=generation, **fallback)
+            self._thumbnail_bindings[track_id] = (source, dpr, key)
         self.viewport().update()
 
     def thumbnail_for_track(self, track_id):
@@ -475,6 +479,12 @@ class TrackTableView(QTableView):
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
         self._schedule_artwork()
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange and hasattr(self, "_visible_timer"):
+            self._schedule_artwork()
+        return handled
 
     def scrollContentsBy(self, dx, dy):  # noqa: N802
         super().scrollContentsBy(dx, dy)

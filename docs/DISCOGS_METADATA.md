@@ -25,7 +25,8 @@ personal token under the current Discogs instructions, then in Music Vault:
 4. Choose **Test Connection** if desired.
 5. Review the data/provider notice and enable Metadata Intelligence.
 6. Choose whether to enable Discogs, MusicBrainz secondary lookup, verified
-   text-tag writeback, gap-only artwork, and an initial existing-library scan.
+   text-tag writeback, missing artwork, optional thumbnail upgrades, and an
+   initial existing-library scan.
 7. Save Settings.
 
 The token is stored only in the selected private runtime directory as
@@ -50,7 +51,7 @@ Discogs is preferred automatically for:
 - original-song and version-specific release dates;
 - version identity and release/master context;
 - label/catalogue context; and
-- front artwork for a true gap.
+- front artwork for a true gap or, with separate consent, an unlocked source thumbnail.
 
 Provider preference is not blind authority. A strong, version-consistent
 Discogs match wins only for fields with sufficient evidence. MusicBrainz can
@@ -227,6 +228,24 @@ decisions. Neither a stored catalogue ID nor a matching album name is proof
 that the current edition was accepted. A front-cover change must be
 reviewable and reversible independently of the release metadata.
 
+The optional thumbnail switch starts off and depends on artwork gap filling.
+New imports wake the opted-in worker after the sync writer finishes, even
+when another source failed. Acceptance records a pending front-image request
+in the existing item journal, not a new scan of the library. The worker
+requires an unambiguous official edition, matching accepted evidence, provider
+and release scores of at least 85, and a front for that edition. It checks
+the current consent, locks, history, source image and revision again before
+saving. Interrupted requests can resume in small groups (up to eight per
+wake); transient image failures stop after three attempts. Undoing the
+image does not undo the match or invite an automatic reapply.
+
+For older matches use **Find album art…**. Search and preview are explicit
+MusicBrainz and Cover Art Archive requests; choosing a local image works
+offline. The edition action only offers eligible peers sharing the exact
+edition, not the entire canonical grouping. A different edition is a
+track-only choice. Confirmed changes lock the cover; undo is per track.
+No action in this dialog writes media tags or silently changes other fields.
+
 Only a validated front image from the accepted release is eligible. Image URLs
 and redirects stay on approved HTTPS hosts; encoded bytes, MIME type, format,
 dimensions, pixels, and decodeability are bounded. The image is content-
@@ -242,8 +261,10 @@ may display the best existing valid cover among its member tracks, but no
 track's artwork path is copied, replaced, standardized, deleted, or embedded.
 Missing canonical artist portraits first use MusicBrainz-linked Wikimedia,
 then a validated full-size Discogs artist image, then strict direct Wikimedia,
-only after user opt-in. Existing valid cached portraits are not replaced,
-Discogs `uri150` thumbnails are rejected for automatic selection, and album
+only after user opt-in. Browsing reads the local portrait cache on a worker.
+**Refresh Missing Artist Photos** skips valid and pinned selections. Unrelated
+files and pinned photos survive clearing; a damaged index is not replaced
+automatically. Discogs `uri150` thumbnails are rejected for selection and album
 artwork is never substituted as an artist portrait.
 
 ## Networking, rate limits, cache, and privacy

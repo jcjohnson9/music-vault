@@ -69,6 +69,7 @@ def read_config(path: Path) -> tuple[dict | None, str]:
         "lyrics_online_lookup_enabled", "metadata_intelligence_enabled",
         "metadata_discogs_enabled", "metadata_musicbrainz_secondary_enabled",
         "metadata_writeback_enabled", "metadata_fill_missing_artwork_enabled",
+        "metadata_upgrade_source_thumbnails_enabled",
         "metadata_scan_existing_after_setup",
     ):
         backup[name] = False

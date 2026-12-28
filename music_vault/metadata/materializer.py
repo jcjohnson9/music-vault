@@ -265,6 +265,38 @@ def _restore_rows(conn, table: str, track_id: int, rows: list[dict]) -> None:
         )
 
 
+def _restore_art_only(conn, track_id: int, before: dict, after: dict) -> bool:
+    """Never churn shared or unrelated rows for a presentation-only change."""
+    columns = ("cover_path", "metadata_updated_at", "updated_at")
+    for key in before.keys() - {"track", "track_metadata_fields"}:
+        if before[key] != after[key]:
+            return False
+    if any(before["track"][key] != after["track"][key]
+           for key in TRACK_COLUMNS if key not in columns):
+        return False
+    old = {field["field_name"]: field for field in before["track_metadata_fields"]}
+    new = {field["field_name"]: field for field in after["track_metadata_fields"]}
+    previous = old.pop("artwork", None)
+    if previous == new.pop("artwork", None) or old != new:
+        return False
+    conn.execute(
+        "UPDATE tracks SET cover_path=?, metadata_updated_at=?, updated_at=? WHERE id=?",
+        (*[before["track"][name] for name in columns], track_id),
+    )
+    if previous is None:
+        conn.execute("DELETE FROM track_metadata_fields WHERE track_id=? AND field_name='artwork'", (track_id,))
+    else:
+        conn.execute(
+            "UPDATE track_metadata_fields SET value=:value, provenance=:provenance, "
+            "provider_reference=:provider_reference, confidence=:confidence, "
+            "is_manual=:is_manual, is_locked=:is_locked, updated_at=:updated_at "
+            "WHERE track_id=:track_id AND field_name='artwork'", previous,
+        )
+    if capture_metadata_state(conn, track_id) != before:
+        raise StaleMetadataProposal("artwork_restore_incomplete")
+    return True
+
+
 def undo_materialization(conn: sqlite3.Connection, identifier: str) -> bool:
     """Restore a whole accepted metadata state only if it is still current.
 
@@ -284,6 +316,9 @@ def undo_materialization(conn: sqlite3.Connection, identifier: str) -> bool:
         before, after = json.loads(row[1]), json.loads(row[2])
         if capture_metadata_state(conn, track_id) != after:
             raise StaleMetadataProposal("metadata_changed_since_materialization")
+        if _restore_art_only(conn, track_id, before, after):
+            conn.execute("UPDATE metadata_materializations SET undone_at=? WHERE id=?", (utc_now(), identifier))
+            return True
         for table in ("artists", "canonical_albums"):
             accepted_entities = {entity["id"]: entity for entity in after[table]}
             for entity in before[table]:

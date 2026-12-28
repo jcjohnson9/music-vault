@@ -832,6 +832,40 @@ def test_discogs_artwork_cache_reuses_fresh_validated_entry(tmp_path):
     assert len(session.calls) == 1
 
 
+def test_multiple_caches_do_not_lose_peer_entries_or_trust_wrong_editions(tmp_path):
+    def worker():
+        response = FakeResponse(headers={"Content-Type": "image/png"}, body=image_bytes())
+        return DiscogsArtworkCache(tmp_path, session=FakeSession([response]), resolver=public_dns)
+
+    a, b = worker(), worker()
+    first = artwork_candidate()
+    second = artwork_candidate(release_id="202", provider_page_url="https://www.discogs.com/release/202")
+    assert b.lookup(first) is None
+    for cache, candidate in ((a, first), (b, second)):
+        assert cache.fetch_for_gap(candidate, accepted_release_id=candidate.release_id,
+                                   provider_score=96, current_cover_path=None)
+    assert a.lookup(second).release_id == "202"
+    assert b.lookup(first).release_id == "101"
+    assert len(a.session.calls) == len(b.session.calls) == 1
+    raw = a._load()["entries"]["101"]
+    assert b._record_from_manifest("202", raw, require_fresh=True) is None
+    assert not b._safe_cache_path("../" + raw["cache_file"])
+    assert not b._safe_cache_path(raw["cache_file"] + ":other")
+
+
+@pytest.mark.parametrize("contents", [b"{", b'{"schema_version":2,"entries":{}}', b"x" * 129])
+def test_damaged_or_large_index_is_not_rebuilt_from_empty(tmp_path, monkeypatch, contents):
+    monkeypatch.setattr("music_vault.metadata.discogs_artwork.MAX_INDEX_BYTES", 128)
+    cache = DiscogsArtworkCache(tmp_path, session=FakeSession([]), resolver=public_dns)
+    cache.index_path.write_bytes(contents)
+    assert cache.lookup(artwork_candidate()) is None
+    with pytest.raises(DiscogsArtworkError, match="index_unavailable"):
+        cache._update_index("101", {"release_id": "101"})
+    assert cache.index_path.read_bytes() == contents
+    assert not cache.session.calls
+    assert list(tmp_path.iterdir()) == [cache.index_path]
+
+
 def test_valid_existing_cover_stops_before_discogs_network(tmp_path):
     valid = tmp_path / "valid.png"
     valid.write_bytes(image_bytes())

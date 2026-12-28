@@ -6,7 +6,6 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import socket
 import threading
 import time
@@ -16,21 +15,19 @@ from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 if TYPE_CHECKING:
     import requests
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, Signal, Slot
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QLockFile, QObject, Signal, Slot
 from PySide6.QtGui import QColor, QImage, QImageReader, QLinearGradient, QPainter
 
-from music_vault.core.paths import (
-    artist_image_files_dir,
-    artist_image_index_path,
-    artist_images_dir,
-)
+from music_vault.core.paths import artist_images_dir
+from music_vault.core.library_availability import _probe
+from .artwork import ArtworkError, private_art_directory, store_art_bytes
 from music_vault.core.acceptance_network import (
     record_provider_factory_invocation,
     record_provider_task_dispatch,
@@ -47,6 +44,7 @@ MAX_IMAGE_PIXELS = 25_000_000
 MIN_NEW_PORTRAIT_DIMENSION = 320
 MIN_PORTRAIT_ASPECT_RATIO = 0.45
 MAX_PORTRAIT_ASPECT_RATIO = 2.2
+MAX_PORTRAIT_INDEX_BYTES = 16 * 1024 * 1024
 MAX_CACHE_REPAIR_GROUPS = 10_000
 MAX_CACHE_IDENTITIES_PER_GROUP = 256
 CONNECT_TIMEOUT_SECONDS = 5.0
@@ -1587,19 +1585,17 @@ class ArtistImageCache:
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         self.root = Path(root) if root is not None else artist_images_dir()
-        self.root = self.root.expanduser().resolve()
-        if root is None:
-            self.files_dir = artist_image_files_dir().resolve()
-            self.index_path = artist_image_index_path().resolve()
-        else:
-            self.files_dir = (self.root / "files").resolve()
-            self.index_path = (self.root / "index.json").resolve()
-        if self.files_dir.parent != self.root or self.index_path.parent != self.root:
-            raise ValueError("Artist-image cache paths must remain inside the cache root.")
+        # Resolving before checking for redirects would erase the boundary.
+        self.root = self.root.expanduser().absolute()
+        self.files_dir = self.root / "files"
+        self.index_path = self.root / "index.json"
+        self._index_digest: bytes | None = None
+        self._index_unreadable = False
         self.clock = clock
         self._lock = threading.RLock()
         self._manifest: dict[str, Any] | None = None
         self._clear_epoch = 0
+        self._revisions: dict[str, int] = {}
         self._identity_epochs: dict[str, int] = {}
 
     @staticmethod
@@ -1621,54 +1617,131 @@ class ArtistImageCache:
             "aliases": {},
         }
 
+    def _index_bytes(self) -> bytes | None:
+        state = _probe(self.index_path)
+        if state == "missing" or (state == "offline" and _probe(self.root) == "missing"):
+            return None
+        if state != "available":
+            # A never-created cache can have more than one missing parent.
+            if state == "offline" and any(_probe(p) == "missing" for p in self.index_path.parents if p.name):
+                return None
+            raise OSError("portrait_cache_unavailable")
+        with self.index_path.open("rb") as stream:
+            raw = stream.read(MAX_PORTRAIT_INDEX_BYTES + 1)
+        if len(raw) > MAX_PORTRAIT_INDEX_BYTES:
+            raise OSError("portrait_index_limit")
+        return raw
+
+    @staticmethod
+    def _valid_selection(record: object) -> bool:
+        """A malformed pin or undo record is not consent to discard it."""
+        if not isinstance(record, dict):
+            return False
+        for item in (record, record.get("previous_selection", {})):
+            if not isinstance(item, dict):
+                return False
+            flags = ("pin_override", "pinned", "manual", "is_pinned", "is_manual", "selection_cleared")
+            if any(not isinstance(item.get(flag, False), bool) for flag in flags):
+                return False
+            owners = item.get("protected_selection_keys", [])
+            if not isinstance(owners, list) or not all(isinstance(owner, str) for owner in owners):
+                return False
+        return True
+
     def _load(self) -> dict[str, Any]:
         if self._manifest is not None:
             return self._manifest
         try:
-            loaded = json.loads(self.index_path.read_text(encoding="utf-8"))
-            if (
-                not isinstance(loaded, dict)
-                or loaded.get("schema_version") != ARTIST_IMAGE_CACHE_SCHEMA_VERSION
-                or not isinstance(loaded.get("entries"), dict)
-            ):
+            raw = self._index_bytes()
+            loaded = self._empty_manifest() if raw is None else json.loads(raw.decode("utf-8"))
+            if (not isinstance(loaded, dict)
+                    or type(loaded.get("schema_version")) is not int
+                    or loaded["schema_version"] != ARTIST_IMAGE_CACHE_SCHEMA_VERSION
+                    or not isinstance(loaded.get("entries"), dict)
+                    or not all(self._valid_selection(r) for r in loaded["entries"].values())
+                    or not isinstance(loaded.setdefault("aliases", {}), dict)
+                    or not all(isinstance(group, str) or (
+                        isinstance(group, list) and all(isinstance(key, str) for key in group)
+                    ) for group in loaded["aliases"].values())):
                 raise ValueError("unsupported cache manifest")
-            if not isinstance(loaded.get("aliases"), dict):
-                loaded["aliases"] = {}
+            self._index_digest = None if raw is None else hashlib.sha256(raw).digest()
+            self._index_unreadable = False
             self._manifest = loaded
-        except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+        except (OSError, ValueError, RecursionError):
+            # Never replace a damaged/unsupported manifest with a blank one.
+            # It may still contain the only copy of a pin or undo history.
+            self._index_unreadable = True
             self._manifest = self._empty_manifest()
         return self._manifest
 
-    def _write_manifest(self) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
-        temporary = self.root / f".index-{uuid.uuid4().hex}.tmp"
+    def _write_manifest(self, *, remove=()) -> None:
+        manifest = self._load()
+        if self._index_unreadable:
+            raise OSError("portrait_index_unavailable")
         try:
-            with temporary.open("w", encoding="utf-8", newline="\n") as stream:
-                json.dump(self._load(), stream, indent=2, sort_keys=True, ensure_ascii=False)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.index_path)
+            private_art_directory(self.root)
+        except ArtworkError as exc:
+            raise OSError("portrait_cache_unavailable") from exc
+        lock = QLockFile(str(self.index_path.with_suffix(".lock")))
+        if not lock.tryLock(300):
+            raise OSError("portrait_index_busy")
+        try:
+            current = self._index_bytes()
+            if (hashlib.sha256(current).digest() if current is not None else None) != self._index_digest:
+                raise StalePortraitSelection("portrait_index_changed")
+            body = (json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+            if len(body) > MAX_PORTRAIT_INDEX_BYTES:
+                raise OSError("portrait_index_limit")
+            temporary = self.root / f".index-{uuid.uuid4().hex}.tmp"
+            owned = temporary.open("xb")
+            try:
+                with owned as stream:
+                    stream.write(body)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, self.index_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            self._index_digest = hashlib.sha256(body).digest()
+            if remove:
+                retained = {path for record in manifest["entries"].values()
+                            for path in self._record_files(record)}
+                for path in set(remove) - retained:
+                    # The manifest is already committed. Failure to delete
+                    # redundant bytes must not resurrect discarded authority.
+                    if path.parent == self.files_dir and _probe(path) == "available":
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
         finally:
-            temporary.unlink(missing_ok=True)
+            lock.unlock()
 
     def _safe_cached_path(self, relative_value: object) -> Path | None:
         text = str(relative_value or "").replace("\\", "/")
-        relative = PurePosixPath(text)
-        if relative.is_absolute() or len(relative.parts) != 2 or relative.parts[0] != "files":
+        if not re.fullmatch(r"files/[0-9a-f]{64}\.(jpg|png|webp)", text):
             return None
-        if relative.parts[1] in {"", ".", ".."}:
-            return None
-        candidate = (self.root / Path(*relative.parts)).resolve()
-        if candidate.parent != self.files_dir:
-            return None
-        return candidate
+        path = self.root / text
+        return path if _probe(path) == "available" else None
+
+    def _read_portrait(self, path: Path, content_type: str) -> ValidatedImage:
+        with path.open("rb") as stream:
+            payload = stream.read(MAX_IMAGE_BYTES + 1)
+        if len(payload) > MAX_IMAGE_BYTES:
+            raise ArtistImageContentError("image_size_rejected")
+        validated = validate_image_payload(payload, content_type)
+        if hashlib.sha256(payload).hexdigest() != path.stem:
+            # A different, well-formed image is not an owned corrupt cache
+            # object. Never discard it as a side effect of browsing.
+            raise OSError("portrait_content_changed")
+        return validated
 
     def _drop_broken_entry(self, entry_key: str, file_path: Path | None = None) -> None:
         entries = self._load()["entries"]
         record = entries.get(entry_key)
         if isinstance(record, Mapping) and (self._record_is_pinned(record) or record.get("previous_selection")):
             return  # Missing content never removes selection/restore authority.
+        before = copy.deepcopy(self._load())
         entries.pop(entry_key, None)
         aliases = self._load().get("aliases") or {}
         for alias_key, targets in tuple(aliases.items()):
@@ -1678,15 +1751,10 @@ class ArtistImageCache:
                 aliases[alias_key] = remaining
             else:
                 aliases.pop(alias_key, None)
-        if file_path is not None and file_path.parent == self.files_dir:
-            referenced_elsewhere = any(
-                isinstance(record, Mapping)
-                and file_path in self._record_files(record)
-                for record in entries.values()
-            )
-            if not referenced_elsewhere:
-                file_path.unlink(missing_ok=True)
-        self._write_manifest()
+        try:
+            self._write_manifest(remove=(file_path,) if file_path else ())
+        except (OSError, StalePortraitSelection, ValueError):
+            self._manifest = before
 
     @staticmethod
     def _record_is_pinned(record: Mapping[str, Any]) -> bool:
@@ -1733,6 +1801,18 @@ class ArtistImageCache:
                 if expected and known and str(expected).casefold() != str(known).casefold():
                     return False
         return True
+
+    def revision_token(self, identity: ArtistIdentity) -> tuple[int, ...]:
+        """Cheap, in-memory invalidation only; no GUI-thread file reads or image decoding."""
+        return (self._clear_epoch, *(self._revisions.get(key, 0) for key in identity.cache_identities))
+
+    @property
+    def index_unavailable(self) -> bool:
+        return self._index_unreadable
+
+    def _changed(self, identity: ArtistIdentity) -> None:
+        for key in identity.cache_identities:
+            self._revisions[key] = self._revisions.get(key, 0) + 1
 
     def _record_files(self, record: Mapping[str, Any]) -> set[Path]:
         records = (record, record.get("previous_selection"))
@@ -1804,6 +1884,7 @@ class ArtistImageCache:
         except Exception:
             self._manifest = before
             raise
+        self._changed(identity)
         result = self.lookup(identity, repair=False)
         if result is None:
             raise ArtistImageContentError("portrait_selection_unavailable")
@@ -1834,7 +1915,7 @@ class ArtistImageCache:
             path = self._safe_cached_path(previous.get("cache_file"))
             if path is None or not path.is_file() or path.stat().st_size > MAX_IMAGE_BYTES:
                 raise ArtistImageContentError("portrait_previous_selection_unavailable")
-            validate_image_payload(path.read_bytes(), str(previous.get("content_type") or ""))
+            self._read_portrait(path, str(previous.get("content_type") or ""))
             restored = dict(previous)
             restored["previous_selection"] = {key: value for key, value in record.items() if key != "previous_selection"}
             return self._commit_selection_record(identity, restored)
@@ -1949,17 +2030,13 @@ class ArtistImageCache:
                     broken.append((entry_key, cache_file))
                     continue
                 try:
-                    if cache_file.stat().st_size > MAX_IMAGE_BYTES:
-                        raise ArtistImageContentError("image_size_rejected")
-                    image = validate_image_payload(
-                        cache_file.read_bytes(),
-                        str(record.get("content_type") or ""),
-                    )
-                except (OSError, ArtistImageContentError):
+                    image = self._read_portrait(cache_file, str(record.get("content_type") or ""))
+                except (OSError, ArtistImageContentError) as exc:
                     if self._record_is_pinned(record) or record.get("selection_revision") or record.get("previous_selection"):
                         missing_authority.append((entry_key, record))
                         continue
-                    broken.append((entry_key, cache_file))
+                    if isinstance(exc, ArtistImageContentError):
+                        broken.append((entry_key, cache_file))
                     continue
                 resolved.append(
                     (
@@ -2037,6 +2114,8 @@ class ArtistImageCache:
                                                  "discogs_artist_id": result.discogs_artist_id}, result.identity):
                 raise ArtistImageContentError("portrait_identity_mismatch")
             selection = self.selection(result.identity)
+            if self._index_unreadable:
+                raise OSError("portrait_index_unavailable")
             if expected_revision is not None and expected_revision != selection.revision:
                 raise StalePortraitSelection("portrait_selection_changed")
             existing = selection.result
@@ -2060,18 +2139,12 @@ class ArtistImageCache:
                     )
                 )
                 digest = hashlib.sha256(validated.payload).hexdigest()
-                self.files_dir.mkdir(parents=True, exist_ok=True)
-                cache_file = self.files_dir / f"{digest}.{validated.extension}"
-                if not cache_file.exists():
-                    temporary = self.files_dir / f".{digest}-{uuid.uuid4().hex}.tmp"
-                    try:
-                        with temporary.open("wb") as stream:
-                            stream.write(validated.payload)
-                            stream.flush()
-                            os.fsync(stream.fileno())
-                        os.replace(temporary, cache_file)
-                    finally:
-                        temporary.unlink(missing_ok=True)
+                try:
+                    cache_file = store_art_bytes(
+                        self.files_dir, f"{digest}.{validated.extension}", validated.payload,
+                    )
+                except ArtworkError as exc:
+                    raise OSError("portrait_cache_unavailable") from exc
                 relative_file = cache_file.relative_to(self.root).as_posix()
                 content_type = validated.content_type
                 retry_after = None
@@ -2151,6 +2224,7 @@ class ArtistImageCache:
             except Exception:
                 self._manifest = before_manifest
                 raise
+            self._changed(result.identity)
             return replace(
                 result,
                 musicbrainz_artist_id=musicbrainz_id,
@@ -2209,27 +2283,30 @@ class ArtistImageCache:
                     self._load()["aliases"] = {key: [target for target in ([value] if isinstance(value, str) else value) if target in pinned_keys]
                                                for key, value in aliases.items()}
                     try:
-                        self._write_manifest()
+                        self._write_manifest(remove={path for record in removed for path in self._record_files(record)})
                     except Exception:
                         self._manifest = before
                         raise
-                    retained = set().union(*(self._record_files(record) for record in self._load()["entries"].values()))
-                    for record in removed:
-                        for path in self._record_files(record) - retained:
-                            path.unlink(missing_ok=True)
                     return
-                if self.files_dir.is_symlink():
-                    self.files_dir.unlink(missing_ok=True)
-                elif self.files_dir.exists():
-                    shutil.rmtree(self.files_dir)
-                self.index_path.unlink(missing_ok=True)
-                for temporary in self.root.glob(".index-*.tmp") if self.root.exists() else ():
-                    temporary.unlink(missing_ok=True)
+                if self._index_unreadable:
+                    raise OSError("portrait_index_unavailable")
+                if not entries and not self._load()["aliases"]:
+                    return
+                # Clear only content-addressed objects owned by these entries,
+                # never the whole folder, user files or another writer's temp.
+                before = self._load()
+                removed = {path for record in entries.values() for path in self._record_files(record)}
                 self._manifest = self._empty_manifest()
+                try:
+                    self._write_manifest(remove=removed)
+                except Exception:
+                    self._manifest = before
+                    raise
                 return
 
             key = self._entry_key(identity)
             self._identity_epochs[key] = self._identity_epochs.get(key, 0) + 1
+            self._changed(identity)
             if self.selection(identity).pinned:
                 return
             before = copy.deepcopy(self._load())
@@ -2267,17 +2344,12 @@ class ArtistImageCache:
                     "pinned": False, "pin_override": False,
                     "protected_selection_keys": sorted(protected_keys),
                 }
-            remaining = set().union(*(self._record_files(candidate) for candidate in self._load()["entries"].values() if isinstance(candidate, dict)))
             try:
-                self._write_manifest()
+                self._write_manifest(remove={path for record in records if isinstance(record, dict)
+                                             for path in self._record_files(record)})
             except Exception:
                 self._manifest = before
                 raise
-            for record in records:
-                if not isinstance(record, dict):
-                    continue
-                for file_path in self._record_files(record) - remaining:
-                    file_path.unlink(missing_ok=True)
 
     def has_entries(self) -> bool:
         with self._lock:
@@ -2312,6 +2384,8 @@ class ArtistImageCache:
                 if pending != original:
                     self._manifest = pending
                     self._write_manifest()
+                    for _, target in groups:
+                        self._changed(target)
             except Exception:
                 self._manifest = original
                 raise
@@ -2334,7 +2408,13 @@ class ArtistImageCache:
         if not isinstance(entries.get(source_key), dict):
             return False
         record = dict(entries[source_key])
+        if not self._record_matches_identity(record, new_identity):
+            return False
         target_key = self._entry_key(new_identity)
+        current = entries.get(target_key)
+        if (isinstance(current, Mapping) and current.get("selection_cleared")
+                or record.get("selection_cleared")):
+            return False
         if record.get("status") == ArtistImageStatus.RESOLVED.value:
             target = entries.get(target_key)
             if source_key == target_key:
@@ -2461,12 +2541,7 @@ class ArtistImageCache:
                     if file_path is None or not file_path.is_file():
                         continue
                     try:
-                        if file_path.stat().st_size > MAX_IMAGE_BYTES:
-                            continue
-                        image = validate_image_payload(
-                            file_path.read_bytes(),
-                            str(record.get("content_type") or ""),
-                        )
+                        image = self._read_portrait(file_path, str(record.get("content_type") or ""))
                     except (OSError, ArtistImageContentError):
                         continue
                     valid_candidate_count += 1
@@ -2522,46 +2597,56 @@ class ArtistImageCache:
             if dry_run or not changed_aliases:
                 return report
 
-            if self.index_path.is_file():
-                source_hash = hashlib.sha256(self.index_path.read_bytes()).hexdigest()
-                if backup_path is None:
-                    timestamp = self.clock().astimezone(timezone.utc).strftime(
-                        "%Y%m%d_%H%M%S_%f"
-                    )
-                    resolved_backup = self.root / f"index.batch10_5_{timestamp}.json.bak"
-                else:
-                    resolved_backup = Path(backup_path).expanduser().resolve()
-                resolved_backup.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(self.index_path, resolved_backup)
-                if hashlib.sha256(resolved_backup.read_bytes()).hexdigest() != source_hash:
+            raw = self._index_bytes()
+            if raw is None or hashlib.sha256(raw).digest() != self._index_digest:
+                raise StalePortraitSelection("portrait_index_changed")
+            source_hash = hashlib.sha256(raw).hexdigest()
+            if backup_path is None:
+                timestamp = self.clock().astimezone(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+                backup = self.root / f"index.batch10_5_{timestamp}.json.bak"
+            else:
+                backup = Path(backup_path).expanduser().absolute()
+            try:
+                private_art_directory(backup.parent)
+            except ArtworkError as exc:
+                raise OSError("portrait_backup_unavailable") from exc
+            if _probe(backup) != "missing":
+                raise OSError("portrait_backup_unavailable")
+            with backup.open("xb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            with backup.open("rb") as stream:
+                if stream.read(len(raw) + 1) != raw:
                     raise OSError("Artist-image cache index backup verification failed.")
-                report["backup_path"] = str(resolved_backup)
-                report["backup_sha256"] = source_hash
+            report["backup_path"] = str(backup)
+            report["backup_sha256"] = source_hash
 
+            previous_aliases = dict(aliases)
             aliases.update(proposed)
-            self._write_manifest()
+            try:
+                self._write_manifest()
+            except Exception:
+                self._load()["aliases"] = previous_aliases
+                raise
             return report
 
     def statistics(self) -> dict[str, int]:
         with self._lock:
             entries = self._load()["entries"]
-            total_bytes = 0
-            file_count = 0
-            if self.files_dir.exists():
-                for path in self.files_dir.iterdir():
-                    if path.is_file() and not path.is_symlink():
-                        file_count += 1
-                        total_bytes += path.stat().st_size
+            if self._index_unreadable:
+                raise OSError("portrait_index_unavailable")
+            owned = {path for record in entries.values() for path in self._record_files(record)}
             return {
                 "entry_count": len(entries),
-                "file_count": file_count,
-                "total_bytes": total_bytes,
+                "file_count": len(owned),
+                "total_bytes": sum(path.stat().st_size for path in owned),
             }
 
 
 @dataclass
 class _PendingRequest:
-    future: Future[ArtistImageResult]
+    future: Future[tuple[tuple[int, ...], ArtistImageResult]]
     cancel_event: threading.Event
     callbacks: list[Callable[[ArtistImageResult], None]]
     generation: int
@@ -2612,13 +2697,25 @@ class ArtistImageService(QObject):
         cancel_event: threading.Event,
         generation: int,
         expected_revision: str | None = None,
+        missing_only: bool = False,
+        queued_revision: tuple[int, ...] | None = None,
     ) -> ArtistImageResult:
+        if cancel_event.is_set():
+            raise CancelledError()
         selection = self.cache.selection(identity)
+        if self.cache.index_unavailable:
+            return ArtistImageResult(ArtistImageStatus.UNAVAILABLE, identity, error_code="portrait_index_unavailable")
         cached = selection.result
+        # Check *after* reading the selection. A clear/restore can happen
+        # while a worker waits for the cache; never refresh that new choice.
+        if queued_revision is not None and queued_revision != self.cache.revision_token(identity):
+            return cached or ArtistImageResult(ArtistImageStatus.UNAVAILABLE, identity, error_code="portrait_selection_changed")
         if expected_revision is not None and selection.revision != expected_revision:
             return cached or ArtistImageResult(ArtistImageStatus.UNAVAILABLE, identity, error_code="portrait_selection_changed")
         expected_revision = selection.revision
-        if selection.pinned or (cached is not None and not (force and network_enabled)):
+        if selection.pinned or (cached is not None and (
+            not (force and network_enabled) or (missing_only and cached.resolved)
+        )):
             return cached
         if not network_enabled:
             return ArtistImageResult(ArtistImageStatus.DISABLED, identity)
@@ -2673,6 +2770,26 @@ class ArtistImageService(QObject):
                     return replace(current, refresh_error="portrait_cache_write_failed")
                 return ArtistImageResult(ArtistImageStatus.TEMPORARY_ERROR, identity, error_code="portrait_cache_write_failed")
 
+    def _queued_lookup(self, identity, stamp, **options):
+        # The GUI can invalidate a queued lookup before it even reaches a
+        # worker (for example while another artist is waiting on the network).
+        result = self._resolve_job(identity, queued_revision=stamp, **options)
+        # A pin, clear, restore or successful store may have won while the
+        # previous request was running. Reconcile here, never on the GUI.
+        current = self.cache.revision_token(identity)
+        if current != stamp:
+            selected = self.cache.lookup(identity, repair=False)
+            if selected is not None and (selected.cache_file != result.cache_file
+                                         or selected.status != result.status or selected.pinned != result.pinned):
+                result = replace(selected, refresh_error=result.refresh_error)
+            elif selected is None and result.resolved:
+                result = ArtistImageResult(ArtistImageStatus.UNAVAILABLE, identity)
+        return current, result
+
+    def read_cached(self, identity: ArtistIdentity, callback: Callable[[ArtistImageResult], None]) -> bool:
+        """Run a local-only, non-repairing read even on a migration launch."""
+        return self._submit(identity, callback, force=False, network_enabled=False, missing_only=False)
+
     def request(
         self,
         display_name: object,
@@ -2680,6 +2797,7 @@ class ArtistImageService(QObject):
         *,
         force: bool = False,
         network_enabled: bool = True,
+        missing_only: bool = False,
         discogs_artist_id: object = None,
         musicbrainz_artist_id: object = None,
     ) -> bool:
@@ -2693,7 +2811,12 @@ class ArtistImageService(QObject):
                 musicbrainz_artist_id=musicbrainz_artist_id,
             )
         )
-        subject = (identity.cache_identity, identity.normalized_key, identity.discogs_artist_id, identity.musicbrainz_artist_id)
+        return self._submit(identity, callback, force=force, network_enabled=network_enabled,
+                            missing_only=missing_only)
+
+    def _submit(self, identity, callback, *, force, network_enabled, missing_only):
+        subject = (identity.cache_identity, identity.normalized_key, identity.discogs_artist_id,
+                   identity.musicbrainz_artist_id, identity.cache_identities, bool(missing_only))
         key = (subject, bool(force), bool(network_enabled))
         with self._lock:
             if self._closed:
@@ -2705,17 +2828,17 @@ class ArtistImageService(QObject):
                 return False
             cancel_event = threading.Event()
             generation = self._generation
-            expected_revision = self.cache.selection(identity).revision
+            stamp = self.cache.revision_token(identity)
             if network_enabled:
                 record_provider_task_dispatch()
             future = self._executor.submit(
-                self._resolve_job,
-                identity,
+                self._queued_lookup,
+                identity, stamp,
+                missing_only=missing_only,
                 force=bool(force),
                 network_enabled=bool(network_enabled),
                 cancel_event=cancel_event,
                 generation=generation,
-                expected_revision=expected_revision,
             )
             pending = _PendingRequest(
                 future,
@@ -2725,7 +2848,7 @@ class ArtistImageService(QObject):
             )
             self._pending[key] = pending
 
-        def completed(completed_future: Future[ArtistImageResult]) -> None:
+        def completed(completed_future: Future) -> None:
             try:
                 result = completed_future.result()
             except CancelledError:
@@ -2748,7 +2871,7 @@ class ArtistImageService(QObject):
     def _deliver(
         self,
         key: tuple[tuple, bool, bool],
-        result: ArtistImageResult,
+        result: ArtistImageResult | tuple[tuple[int, ...], ArtistImageResult],
         generation: int,
     ) -> None:
         with self._lock:
@@ -2762,12 +2885,17 @@ class ArtistImageService(QObject):
                 return
             self._pending.pop(key)
             callbacks = tuple(pending.callbacks)
-        current = self.cache.selection(result.identity).result
-        if current is not None:
-            result = replace(current, refresh_error=result.refresh_error)
-        elif result.resolved:
-            result = ArtistImageResult(ArtistImageStatus.UNAVAILABLE, result.identity, error_code="portrait_selection_changed")
+        if isinstance(result, tuple):
+            stamp, result = result
+            if stamp != self.cache.revision_token(result.identity):
+                # No provider retry: deliver only the newer local selection.
+                self.read_cached(result.identity, lambda fresh: self._notify(callbacks, fresh))
+                return
         self.result_ready.emit(result.identity.normalized_key, result)
+        self._notify(callbacks, result)
+
+    @staticmethod
+    def _notify(callbacks, result):
         for callback in callbacks:
             try:
                 callback(result)

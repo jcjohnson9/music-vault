@@ -30,6 +30,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from music_vault.core.musical_motion import BeatClock, MusicalMotionState
+from music_vault.ui.artwork_display import sleeve_pixmap
 from music_vault.ui.party_palette import (
     ArtworkPalette,
     DEFAULT_PARTY_PALETTE,
@@ -1443,10 +1444,10 @@ class PartyCanvas(QWidget):
         self._artwork = None
         if artwork is not None and not artwork.isNull():
             bounded = QPixmap(artwork)
-            if max(bounded.width(), bounded.height()) > 1_024:
+            if max(bounded.width(), bounded.height()) > 2_048:
                 bounded = bounded.scaled(
-                    1_024,
-                    1_024,
+                    2_048,
+                    2_048,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
@@ -1458,16 +1459,9 @@ class PartyCanvas(QWidget):
         self._artwork_cache = None
         if self._artwork is None or self._artwork.isNull():
             return
-        size = max(96, min(1_024, math.ceil(min(self.width(), self.height()) * 0.34)))
-        scaled = self._artwork.scaled(
-            size,
-            size,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        x = max(0, (scaled.width() - size) // 2)
-        y = max(0, (scaled.height() - size) // 2)
-        self._artwork_cache = scaled.copy(x, y, size, size)
+        # Draw at physical resolution once, not on each beat or paint.
+        size = max(96, math.ceil(min(self.width(), self.height()) * 0.34))
+        self._artwork_cache = sleeve_pixmap(self._artwork, size, dpr=self.devicePixelRatioF())
 
     def set_track_text(self, title: str, artist: str, album: str = "") -> None:
         self._title = str(title or "")[:240]

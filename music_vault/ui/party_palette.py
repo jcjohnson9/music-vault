@@ -17,7 +17,9 @@ from threading import RLock
 from typing import TypeAlias
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QColor, QImage, QImageReader
+from PySide6.QtGui import QColor, QImage
+
+from music_vault.metadata.display_decoder import local_artwork_path, read_artwork
 
 
 RGB: TypeAlias = tuple[int, int, int]
@@ -329,7 +331,7 @@ class PaletteExtractor:
                 digest = hashlib.sha256(payload).hexdigest()
                 if not payload or len(payload) > _MAX_INLINE_ARTWORK_BYTES:
                     return ("bytes-invalid", digest, len(payload)), None
-                return ("bytes", digest, len(payload)), self._sampled(QImage.fromData(payload))
+                return ("bytes", digest, len(payload)), self._sampled(read_artwork(payload, _SAMPLE_EDGE))
 
             key, resolved = self._path_identity(source)
             return key, self._read_path_sample(resolved) if resolved is not None else None
@@ -338,24 +340,18 @@ class PaletteExtractor:
 
     @staticmethod
     def _path_identity(source: str | Path) -> tuple[tuple[object, ...], Path | None]:
-        path = Path(source).expanduser()
+        resolved = local_artwork_path(source)
+        if resolved is None:
+            return ("missing", str(source)), None
         try:
-            resolved = path.resolve(strict=True)
             stat = resolved.stat()
         except (OSError, RuntimeError):
-            return ("missing", str(path)), None
-        if not resolved.is_file():
-            return ("not-file", str(resolved)), None
+            return ("missing", str(source)), None
         return ("path", str(resolved), stat.st_size, stat.st_mtime_ns), resolved
 
     @classmethod
     def _read_path_sample(cls, resolved: Path) -> QImage | None:
-        reader = QImageReader(str(resolved))
-        reader.setAutoTransform(True)
-        size = reader.size()
-        if size.isValid():
-            reader.setScaledSize(_fit_size(size))
-        return cls._sampled(reader.read())
+        return cls._sampled(read_artwork(resolved, _SAMPLE_EDGE))
 
     @staticmethod
     def _sampled(image: QImage) -> QImage | None:
@@ -375,10 +371,9 @@ class PaletteExtractor:
             return "null"
         digest = hashlib.sha256()
         digest.update(f"{image.width()}x{image.height()}".encode("ascii"))
+        # _sampled always returns RGBA8888. Hash visible bytes, not row padding.
         for y in range(image.height()):
-            for x in range(image.width()):
-                color = image.pixelColor(x, y)
-                digest.update(bytes((color.red(), color.green(), color.blue(), color.alpha())))
+            digest.update(image.constScanLine(y)[:image.width() * 4])
         return digest.hexdigest()
 
     @staticmethod

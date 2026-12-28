@@ -201,14 +201,23 @@ not metadata or media edits. Pinned photos survive cache clearing; unpin first
 to remove one. Late responses cannot replace a newer selection or another
 artist with the same display name.
 
-The existing opted-in metadata worker can upgrade an unlocked YouTube thumbnail
-to a validated front cover only for an already accepted, still-matching release.
-Unaccepted suggestions, manual/confirmed artwork and unrelated catalogue art
-remain unchanged. Presentation-art changes have their own conflict-aware
-History Undo; existing image bytes and audio tags are not rewritten. This does
-not start a scan, enable a provider or repair the personal library on startup.
-Older catalogue IDs without an accepted identity journal are not sufficient
-proof for this upgrade and keep their existing image.
+### Choosing a cover
+
+Right-click a track and choose **Find album art…**. Compare its current cover
+with a front image from a specific MusicBrainz edition, or **Choose local
+image…** offline. Keep the current image, change this track, or confirm the
+displayed number of eligible tracks on that exact edition. Each change has
+its own **Undo for this track**. This changes the library display, not audio
+tags, recording credits or the original file. **Rescan embedded art** looks
+only inside local files; it is not an album search.
+
+In Automatic Metadata Intelligence, filling missing artwork and **Also
+replace unlocked video thumbnails with verified album covers** are separate
+choices. The second is off by default and requires the first. A synced track
+can get a verified Discogs front only after its exact edition is accepted.
+A saved release ID alone is not enough. Older matches without that evidence
+keep their art until reviewed. Manual and confirmed choices take priority.
+Enabling artwork does not itself start an existing-library scan.
 
 ## Install the portable release
 

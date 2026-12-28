@@ -119,6 +119,7 @@ class AlbumSummary:
     representative_cover_path: str | None
     edition_count: int = 1
     album_kind: str = "unknown"
+    cover_alternatives: tuple[str, ...] = ()
 
     @property
     def browser_key(self) -> str:
@@ -325,13 +326,7 @@ ranked AS (
         ROW_NUMBER() OVER (
             PARTITION BY title_key, artist_key, year_key
             ORDER BY id
-        ) AS identity_rank,
-        ROW_NUMBER() OVER (
-            PARTITION BY title_key, artist_key, year_key
-            ORDER BY
-                CASE WHEN usable_cover_path IS NULL THEN 1 ELSE 0 END,
-                id
-        ) AS cover_rank
+        ) AS identity_rank
     FROM normalized
 )
 SELECT
@@ -342,7 +337,8 @@ SELECT
     MAX(CASE WHEN identity_rank = 1 THEN album_artist_name END) AS album_artist,
     NULLIF(year_key, '') AS canonical_year,
     COUNT(*) AS track_count,
-    MAX(CASE WHEN cover_rank = 1 THEN usable_cover_path END) AS cover_path
+    json_group_array(json_array(id, usable_cover_path))
+        FILTER (WHERE title_key <> '' AND usable_cover_path IS NOT NULL) AS cover_options
 FROM ranked
 GROUP BY title_key, artist_key, year_key
 ORDER BY
@@ -1276,13 +1272,11 @@ def query_album_summaries(
     legacy_rows = conn.execute(
         _UNMAPPED_ALBUM_SUMMARY_SQL if canonical else _ALBUM_SUMMARY_SQL
     ).fetchall()
-    covers: Mapping[int, str] = {}
+    covers: Mapping[int, tuple[str, ...]] = {}
     if canonical and include_covers:
-        from music_vault.metadata.canonical_albums import representative_album_covers
+        from music_vault.metadata.canonical_albums import album_cover_choices
 
-        covers = representative_album_covers(
-            conn, (int(row["canonical_album_id"]) for row in canonical_rows)
-        )
+        covers = album_cover_choices(conn)
     summaries: list[AlbumSummary] = [
         AlbumSummary(
             key=AlbumKey(
@@ -1299,14 +1293,21 @@ def query_album_summaries(
                 else None
             ),
             track_count=int(row["track_count"]),
-            representative_cover_path=covers.get(int(row["canonical_album_id"])),
+            representative_cover_path=choices[0] if choices else None,
+            cover_alternatives=choices[1:],
             edition_count=int(row["edition_count"]),
             album_kind=str(row["album_kind"]),
         )
         for row in canonical_rows
+        for choices in (covers.get(int(row["canonical_album_id"]), ()),)
     ]
-    summaries.extend(
-        AlbumSummary(
+    for row in legacy_rows:
+        choices = ()
+        if include_covers and row["title_key"]:
+            # Legacy identities do not establish an edition. Stay within the
+            # exact group and preserve the deterministic lowest-ID preference.
+            choices = tuple(dict.fromkeys(path for _, path in sorted(json.loads(row["cover_options"]))))
+        summaries.append(AlbumSummary(
             key=AlbumKey(
                 title_key=str(row["title_key"]),
                 artist_key=str(row["artist_key"]),
@@ -1325,16 +1326,9 @@ def query_album_summaries(
                 else None
             ),
             track_count=int(row["track_count"]),
-            representative_cover_path=(
-                None
-                if not include_covers or str(row["title_key"]) == ""
-                else str(row["cover_path"])
-                if row["cover_path"] is not None
-                else None
-            ),
-        )
-        for row in legacy_rows
-    )
+            representative_cover_path=choices[0] if choices else None,
+            cover_alternatives=choices[1:],
+        ))
     return tuple(sorted(summaries, key=lambda item: item.sort_value))
 
 

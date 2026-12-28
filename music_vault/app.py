@@ -3,7 +3,7 @@
 import sys
 import random
 import json
-import math
+import sqlite3
 import os
 import time
 from functools import partial
@@ -18,7 +18,6 @@ from PySide6.QtCore import (
     Signal,
     QSize,
     QTimer,
-    QRectF,
     QEvent,
     QObject,
 )
@@ -27,8 +26,6 @@ from PySide6.QtGui import (
     QPixmap,
     QDesktopServices,
     QIcon,
-    QPainter,
-    QPainterPath,
     QKeySequence,
     QShortcut,
 )
@@ -169,6 +166,7 @@ from music_vault.core.sync_sources import (
 )
 from music_vault.core.sync_result import SyncFailure, SyncResult, sync_ui_values
 from music_vault.metadata.service import MetadataChangeResult, MetadataService
+from music_vault.metadata.display_sources import display_references, source_fallbacks
 from music_vault.metadata.intelligence_settings import (
     DISCOGS_CONSENT_VERSION,
     METADATA_INTELLIGENCE_CONSENT_VERSION,
@@ -242,7 +240,8 @@ from music_vault.ui.sync_center import (
     sync_outcome_summary,
 )
 from music_vault.ui.theme import COLORS, application_stylesheet, apply_dark_title_bar, repolish
-from music_vault.ui.thumbnail_cache import ThumbnailCache, make_thumbnail_key
+from music_vault.ui.artwork_display import sleeve_pixmap
+from music_vault.ui.thumbnail_cache import SleeveBinding, ThumbnailCache
 
 
 NOW_PLAYING_ROLE = int(Qt.UserRole) + 1
@@ -465,6 +464,8 @@ class MusicVaultWindow(QMainWindow):
         self.sync_center_controller: SyncCenterController | None = None
         self._close_after_sync = False
         self.metadata_service = MetadataService(self.db)
+        self._metadata_wake_requested = False
+        self._metadata_closing = False
         self.metadata_intelligence_tasks = MetadataTaskRunner(self, max_workers=1)
         self.metadata_intelligence_tasks.completed.connect(
             self.on_metadata_intelligence_task_completed
@@ -493,6 +494,9 @@ class MusicVaultWindow(QMainWindow):
             parent=self,
         )
         self._pending_artist_image_keys: set[str] = set()
+        self._artist_lookup_until: dict[tuple[str, bool], float] = {}
+        self._portrait_scan = MetadataTaskRunner(self, max_workers=1)
+        self._portrait_scan.completed.connect(self._missing_portraits_ready)
         self.current_track_id: int | None = None
         self.sync_worker: YouTubeSyncWorker | None = None
         self.is_seeking = False
@@ -513,6 +517,7 @@ class MusicVaultWindow(QMainWindow):
         self.browser_summary_cache = BrowserSummaryCache()
         self._detail_browser_context = None
         self._metadata_editor: MetadataEditorDialog | None = None
+        self._artwork_dialog = None
         self._metadata_remediation_dialog: MetadataRemediationDialog | None = None
         self.browser_summary_loader = BrowserSummaryLoader(self)
         self.browser_summary_loader.loaded.connect(self._browser_summaries_loaded)
@@ -1337,6 +1342,10 @@ class MusicVaultWindow(QMainWindow):
             "Edit Metadata", "metadata", self.open_metadata_editor
         )
         self.edit_metadata_action.setEnabled(False)
+        self.find_art_action = self.library_overflow.add_action(
+            "Find album art…", "albums", lambda: self.find_album_art(self.selected_track_id()),
+        )
+        self.find_art_action.setEnabled(False)
         self.library_overflow.add_action(
             "Review Library Metadata", "metadata", self.open_metadata_remediation
         )
@@ -1344,7 +1353,7 @@ class MusicVaultWindow(QMainWindow):
             "Review Missing Files", "warning", self.remove_missing_tracks,
         )
         self.library_overflow.add_action(
-            "Refresh Art", "refresh", self.refresh_artwork
+            "Rescan embedded art", "refresh", self.refresh_artwork
         )
 
         self.context_play_btn = self.make_action_button("Play", "play", self.play_current_view, object_name="PrimaryButton")
@@ -1724,6 +1733,9 @@ class MusicVaultWindow(QMainWindow):
         )
         if int(getattr(result, "total_imported", 0) or 0):
             self.invalidate_browser_data(BrowserInvalidationReason.YOUTUBE_IMPORT)
+            # Includes partial batches: successfully committed imports already
+            # have their own pending jobs. Do not wait for a later app restart.
+            self.wake_metadata_intelligence()
         self.load_playlists()
         self.refresh_current_view()
         self.refresh_settings_status()
@@ -1995,11 +2007,27 @@ class MusicVaultWindow(QMainWindow):
             intelligence_settings["metadata_writeback_enabled"]
         )
         self.settings_metadata_artwork = QCheckBox(
-            "Automatically Fill Missing Artwork"
+            "Fill missing art from verified Discogs releases"
         )
         self.settings_metadata_artwork.setChecked(
             intelligence_settings["metadata_fill_missing_artwork_enabled"]
         )
+        self.settings_thumbnail_upgrade = QCheckBox(
+            "Also replace unlocked video thumbnails with verified album covers"
+        )
+        self.settings_thumbnail_upgrade.setToolTip(
+            "Applies to matched editions in approved metadata jobs. "
+            "Keeps the original thumbnail and never writes an image to the audio file."
+        )
+        self.settings_thumbnail_upgrade.setChecked(
+            intelligence_settings["metadata_upgrade_source_thumbnails_enabled"]
+        )
+        for prerequisite in (
+            self.settings_metadata_intelligence, self.settings_metadata_discogs,
+            self.settings_metadata_artwork,
+        ):
+            prerequisite.toggled.connect(self._update_thumbnail_upgrade_control)
+        self._update_thumbnail_upgrade_control()
         self.settings_metadata_scan_existing = QCheckBox(
             "Scan Existing Library After Setup"
         )
@@ -2012,7 +2040,8 @@ class MusicVaultWindow(QMainWindow):
         intelligence_options.addWidget(self.settings_metadata_musicbrainz, 1, 1)
         intelligence_options.addWidget(self.settings_metadata_writeback, 2, 0)
         intelligence_options.addWidget(self.settings_metadata_artwork, 2, 1)
-        intelligence_options.addWidget(self.settings_metadata_scan_existing, 3, 0, 1, 2)
+        intelligence_options.addWidget(self.settings_thumbnail_upgrade, 3, 0, 1, 2)
+        intelligence_options.addWidget(self.settings_metadata_scan_existing, 4, 0, 1, 2)
 
         metadata_actions = QHBoxLayout()
         analyze_existing_btn = self.make_action_button(
@@ -2389,8 +2418,9 @@ class MusicVaultWindow(QMainWindow):
         self.cover_art.setObjectName("CoverArt")
         self.cover_art.setFixedSize(76, 76)
         self.cover_art.setAlignment(Qt.AlignCenter)
-        self.cover_art.setPixmap(
-            render_icon_pixmap("music-note", 30, COLORS["text_primary"])
+        self._dock_art = SleeveBinding(
+            self.thumbnail_cache, self.cover_art, 72, radius=10.0,
+            placeholder=render_icon_pixmap("music-note", 30, COLORS["text_primary"]),
         )
 
         track_info = QVBoxLayout()
@@ -2669,7 +2699,7 @@ class MusicVaultWindow(QMainWindow):
 
         selected_track_id = self.selected_track_id()
 
-        self.library_table.set_tracks(tracks)
+        self.library_table.set_tracks(self._with_cover_sources(tracks))
         self.track_row_map = {}
         self._playing_row = None
         self._styled_now_playing_track_id = None
@@ -2788,42 +2818,26 @@ class MusicVaultWindow(QMainWindow):
         *,
         dpr: float | None = None,
     ) -> QPixmap:
-        pixel_ratio = float(self.devicePixelRatioF() if dpr is None else dpr)
-        if not math.isfinite(pixel_ratio) or pixel_ratio <= 0:
-            pixel_ratio = 1.0
-        pixel_ratio = min(pixel_ratio, 4.0)
-        physical_size = max(1, int(math.ceil(size * pixel_ratio)))
-        scaled = source.scaled(
-            QSize(physical_size, physical_size),
-            Qt.KeepAspectRatioByExpanding,
-            Qt.SmoothTransformation,
+        return sleeve_pixmap(
+            source, size, dpr=self.devicePixelRatioF() if dpr is None else dpr, radius=radius,
         )
-        x_offset = max(0, (scaled.width() - physical_size) // 2)
-        y_offset = max(0, (scaled.height() - physical_size) // 2)
-        target = QPixmap(physical_size, physical_size)
-        target.fill(Qt.transparent)
-        painter = QPainter(target)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        path = QPainterPath()
-        physical_radius = radius * pixel_ratio
-        path.addRoundedRect(
-            QRectF(0, 0, physical_size, physical_size),
-            physical_radius,
-            physical_radius,
-        )
-        painter.setClipPath(path)
-        painter.drawPixmap(
-            0,
-            0,
-            scaled,
-            x_offset,
-            y_offset,
-            physical_size,
-            physical_size,
-        )
-        painter.end()
-        target.setDevicePixelRatio(pixel_ratio)
-        return target
+
+    def _with_cover_sources(self, tracks):
+        # Keep a cheap current reference for all rows. Load alternate strings
+        # in bulk, then let the visible-row workers decode only when needed.
+        try:
+            alternatives = source_fallbacks(self.db.conn, (
+                row["id"] for row in tracks if "cover_path" in row.keys() and row["cover_path"]
+            ))
+        except sqlite3.Error:
+            return tracks
+        if not alternatives:
+            return tracks
+        return [
+            dict(row, cover_alternatives=alternatives[row["id"]])
+            if row["id"] in alternatives else row
+            for row in tracks
+        ]
 
     def _browser_model(self, kind: str) -> MediaGridModel:
         return self.album_browser_model if kind == "albums" else self.artist_browser_model
@@ -2934,6 +2948,7 @@ class MusicVaultWindow(QMainWindow):
             title=summary.album_title,
             subtitle=" • ".join(details),
             artwork_path=cover_path,
+            cover_alternatives=summary.cover_alternatives,
             image_state=(MediaImageState.LOADING if cover_path else MediaImageState.MISSING),
         )
 
@@ -2974,6 +2989,7 @@ class MusicVaultWindow(QMainWindow):
             # summaries; rejecting its stale callback must not strand the card.
             self.artist_image_service.cancel_all()
             self._pending_artist_image_keys.clear()
+            self._artist_lookup_until.clear()
         self._browser_summary_maps[kind] = {
             summary.browser_key: summary for summary in summaries
         }
@@ -3062,6 +3078,9 @@ class MusicVaultWindow(QMainWindow):
             "Open Album" if self._active_browser_kind == "albums" else "Open Artist",
         )
         action.triggered.connect(lambda: self.open_browser_item(browser_key))
+        if self._active_browser_kind == "albums" and isinstance(summary, AlbumSummary):
+            find_cover = menu.addAction(ui_icon("albums", 18), "Find album art…")
+            find_cover.triggered.connect(lambda: self.find_album_art_for_group(summary))
         if self._active_browser_kind == "artists":
             item = self.artist_browser_model.item_for_key(browser_key)
             if item is not None:
@@ -3127,26 +3146,9 @@ class MusicVaultWindow(QMainWindow):
             return
         model = self._browser_model(kind)
         dpr = self.browser_view.devicePixelRatioF()
-        crop = "square" if kind == "albums" else "portrait"
-        generation = self.thumbnail_cache.generation
-        model.set_thumbnail_generation(generation)
+        model.set_thumbnail_generation(self.thumbnail_cache.generation)
         for browser_key in browser_keys:
-            item = model.item_for_key(browser_key)
-            if (
-                item is None
-                or not item.artwork_path
-                or item.image_state is MediaImageState.FAILED
-            ):
-                continue
-            thumbnail_key = make_thumbnail_key(item.artwork_path, 156, dpr, crop)
-            model.bind_thumbnail(browser_key, thumbnail_key)
-            self.thumbnail_cache.request(
-                item.artwork_path,
-                156,
-                dpr,
-                crop=crop,
-                generation=generation,
-            )
+            model.request_thumbnail(browser_key, 156, dpr)
 
         if kind != "artists":
             return
@@ -3154,64 +3156,36 @@ class MusicVaultWindow(QMainWindow):
             self.config.get("artist_image_fetch_enabled") is True
             and self._provider_work_allowed()
         )
-        normalized_artist_counts: dict[str, int] = {}
-        if not self._provider_work_allowed():
-            for candidate in self._browser_summary_maps["artists"].values():
-                normalized = candidate.key.normalized_name
-                normalized_artist_counts[normalized] = (
-                    normalized_artist_counts.get(normalized, 0) + 1
-                )
+        now = time.monotonic()
         for browser_key in browser_keys:
             item = self.artist_browser_model.item_for_key(browser_key)
             summary = self._browser_summary_maps["artists"].get(browser_key)
             if (
-                item is None
+                item is None or item.artwork_path
                 or not isinstance(summary, ArtistSummary)
                 or not summary.key.normalized_name
-                or item.artwork_path
                 or browser_key in self._pending_artist_image_keys
+                or self._artist_lookup_until.get((browser_key, network_enabled), 0) > now
             ):
                 continue
-            identity = self.artist_image_identity(summary)
-            cached = self.artist_image_cache.lookup(
-                identity,
-                repair=self._provider_work_allowed(),
-            )
-            if (
-                cached is None
-                and not self._provider_work_allowed()
-                and (identity.discogs_artist_id or identity.musicbrainz_artist_id)
-                and normalized_artist_counts.get(summary.key.normalized_name) == 1
-            ):
-                # A migration-startup process cannot rewrite legacy name-keyed
-                # cache entries. It may still display one when the canonical
-                # browser proves that normalized identity is unambiguous.
-                cached = self.artist_image_cache.lookup(
-                    ArtistIdentity.from_display_name(summary.display_name),
-                    repair=False,
-                )
-                if cached is not None:
-                    # The canonical browser proved this legacy name unambiguous;
-                    # bind this cache-only result to that exact current identity.
-                    cached = replace(cached, identity=identity)
-            if cached is not None and cached.status is ArtistImageStatus.RESOLVED:
-                self._artist_image_result(browser_key, cached)
-                continue
-            if not network_enabled:
-                # A quiescent launch may display valid cache entries, but a
-                # miss must not queue work or mutate negative-cache state.
-                continue
+            # Allow name aliases only when the canonical summary proves
+            # them safe, even in a quiescent, cache-only process.
             self._pending_artist_image_keys.add(browser_key)
+            identity = self.artist_image_identity(summary)
+            def receive(result, key=browser_key):
+                self._portrait_ready(key, result, network_enabled)
+
             if network_enabled:
-                self.artist_browser_model.replace_item(
-                    browser_key,
-                    image_state=MediaImageState.LOADING,
-                )
-            self.artist_image_service.request(
-                identity,
-                lambda result, key=browser_key: self._artist_image_result(key, result),
-                network_enabled=network_enabled,
-            )
+                self.artist_image_service.request(identity, receive)
+            else:
+                self.artist_image_service.read_cached(identity, receive)
+
+    def _portrait_ready(self, browser_key, result, enabled):
+        if not result.resolved:
+            # Rendering a placeholder emits dataChanged too. A miss is not a
+            # request to immediately retry in a tight worker/paint loop.
+            self._artist_lookup_until[browser_key, enabled] = time.monotonic() + 60
+        self._artist_image_result(browser_key, result)
 
     @staticmethod
     def artist_image_identity(summary: ArtistSummary) -> ArtistIdentity:
@@ -3311,15 +3285,16 @@ class MusicVaultWindow(QMainWindow):
         if not self._same_artist_image_identity(result.identity, self.artist_image_identity(summary)):
             return
         self._pending_artist_image_keys.discard(browser_key)
-        if not result.resolved:
-            retained = self.artist_image_cache.lookup(result.identity, repair=False)
-            if retained is not None and retained.resolved:
-                result = retained
+        if not result.resolved and item.artwork_path and item.has_cached_image:
+            # Negative refresh results never displace a good displayed
+            # selection. A clear explicitly removes that binding instead.
+            if item.image_state == MediaImageState.LOADING:
+                self.artist_browser_model.replace_item(browser_key, image_state=MediaImageState.READY)
+            return
 
         if (
             result.status is ArtistImageStatus.RESOLVED
             and result.cache_file is not None
-            and result.cache_file.is_file()
         ):
             self.artist_browser_model.replace_item(
                 browser_key,
@@ -3431,59 +3406,79 @@ class MusicVaultWindow(QMainWindow):
         if self.config.get("artist_image_fetch_enabled") is not True:
             return
 
-        try:
-            summaries = load_artist_summaries(
-                Path(getattr(self.db, "db_path", database_path()))
-            )
-        except Exception:
-            self.statusBar().showMessage(
-                "Artist-photo refresh could not load the canonical artist list.",
-                8000,
-            )
+        if self._portrait_scan.pending_count:
             return
+        database = Path(self.db.db_path)
+        cache = self.artist_image_cache
 
+        def collect(cancel):
+            targets = []
+            for summary in load_artist_summaries(database):
+                if cancel.is_set():
+                    return ()
+                if not summary.key.normalized_name:
+                    continue
+                identity = MusicVaultWindow.artist_image_identity(summary)
+                selection = cache.selection(identity)
+                if not selection.pinned and not (selection.result and selection.result.resolved):
+                    targets.append((summary.browser_key, identity))
+            return tuple(targets)
+
+        self.statusBar().showMessage("Checking the local artist photo cache…", 8000)
+        self._portrait_scan.submit("missing_portraits", collect)
+
+    def _missing_portraits_ready(self, result):
+        if (self._metadata_closing or not self._provider_work_allowed()
+                or self.config.get("artist_image_fetch_enabled") is not True):
+            return
+        if result.error:
+            self.statusBar().showMessage("Could not check the local artist photos.", 8000)
+            return
         queued = 0
-        for summary in summaries:
-            identity = self.artist_image_identity(summary)
-            cached = self.artist_image_cache.lookup(identity)
-            if cached is not None and cached.status is ArtistImageStatus.RESOLVED:
-                continue
-            browser_key = summary.browser_key
+        for browser_key, identity in result.value:
             if browser_key in self._pending_artist_image_keys:
                 continue
-            self._pending_artist_image_keys.add(browser_key)
-            queued += int(
-                self.artist_image_service.request(
-                    identity,
-                    lambda result, key=browser_key: self._artist_image_result(
-                        key, result
-                    ),
-                    force=True,
-                    network_enabled=True,
-                )
-            )
-
+            if browser_key in self._browser_summary_maps["artists"]:
+                self._pending_artist_image_keys.add(browser_key)
+            queued += int(self.artist_image_service.request(
+                identity, lambda value, key=browser_key: self._portrait_ready(key, value, True),
+                force=True, network_enabled=True, missing_only=True,
+            ))
         self.statusBar().showMessage(
-            (
-                f"Queued {queued} missing canonical artist photo"
-                + ("s" if queued != 1 else "")
-                if queued
-                else "No missing canonical artist photos needed refresh."
-            ),
-            8000,
+            f"Queued {queued} missing artist photo{'s' if queued != 1 else ''}."
+            if queued else "No missing artist photos needed refresh.", 8000,
         )
+
+    def _clear_portraits(self, identity=None) -> bool:
+        if self._current_runtime_policy().migration_performed:
+            self._show_provider_deferred()
+            return False
+        self._portrait_scan.cancel_all()
+        self._pending_artist_image_keys.clear()
+        self._artist_lookup_until.clear()
+        try:
+            self.artist_image_service.clear_cache(identity)
+        except (OSError, TypeError, ValueError):
+            self._reset_abandoned_artist_image_states()
+            self.statusBar().showMessage(
+                "Artist photo index changed or is unavailable. Nothing cleared. Reopen to retry.", 8000,
+            )
+            return False
+        return True
 
     def clear_cached_artist_photo(self, browser_key: str) -> None:
         summary = self._browser_summary_maps["artists"].get(browser_key)
         item = self.artist_browser_model.item_for_key(browser_key)
         if not isinstance(summary, ArtistSummary) or item is None:
             return
+        identity = self.artist_image_identity(summary)
+        if self.artist_image_cache.selection(identity).pinned:
+            self.statusBar().showMessage("Unpin this artist photo before clearing it.", 6000)
+            return
+        if not self._clear_portraits(identity):
+            return
         if item.artwork_path:
             self.thumbnail_cache.invalidate_source(item.artwork_path)
-        self.artist_image_service.clear_cache(
-            self.artist_image_identity(summary)
-        )
-        self._pending_artist_image_keys.clear()
         self._reset_abandoned_artist_image_states()
         self.artist_browser_model.replace_item(
             browser_key,
@@ -3514,6 +3509,8 @@ class MusicVaultWindow(QMainWindow):
     def invalidate_browser_data(
         self,
         reason: BrowserInvalidationReason | str,
+        *,
+        artwork_paths=None,
     ) -> None:
         """Invalidate only browser data affected by a real library mutation."""
         plan = self.browser_summary_cache.invalidate(reason)
@@ -3524,16 +3521,22 @@ class MusicVaultWindow(QMainWindow):
             self.browser_summary_loader.invalidate("albums")
             self._browser_model_revisions["albums"] = None
         if plan.artist_summaries:
+            scan = getattr(self, "_portrait_scan", None)
+            if scan:
+                scan.cancel_all()
             self.browser_summary_loader.invalidate("artists")
             self._browser_model_revisions["artists"] = None
-        if plan.album_thumbnails:
-            for item in self.album_browser_model.items():
-                if item.artwork_path:
-                    self.thumbnail_cache.invalidate_source(item.artwork_path)
+        if plan.album_thumbnails and artwork_paths is None:
+            artwork_paths = (
+                path for item in self.album_browser_model.items()
+                for path in (item.artwork_path, *getattr(item, "cover_alternatives", ())) if path
+            )
         if plan.artist_thumbnails:
-            for item in self.artist_browser_model.items():
-                if item.artwork_path:
-                    self.thumbnail_cache.invalidate_source(item.artwork_path)
+            artwork_paths = (*tuple(artwork_paths or ()), *(
+                item.artwork_path for item in self.artist_browser_model.items() if item.artwork_path
+            ))
+        if artwork_paths is not None:
+            self.thumbnail_cache.invalidate_sources(artwork_paths)
 
     def open_album(self, browser_key: str) -> None:
         summary = self._browser_summary_maps["albums"].get(str(browser_key))
@@ -3580,6 +3583,7 @@ class MusicVaultWindow(QMainWindow):
                 or (controller is not None and controller._batch_running())
                 or self._metadata_remediation_dialog is not None
                 or getattr(self, "_metadata_editor", None) is not None
+                or getattr(self, "_artwork_dialog", None) is not None
                 or (not wait_for_metadata and self.metadata_intelligence_tasks.pending_count)):
             self.statusBar().showMessage("Finish sync or metadata work before scanning local files.", 6000)
             return False
@@ -3608,8 +3612,10 @@ class MusicVaultWindow(QMainWindow):
                     if self.party_mode_active and self.party_mode_window is not None:
                         self.party_mode_window.refresh_from_host(force=True)
             self.write_app_status()
-            if result.importing and not result.cancelled and not result.failed:
-                self.wake_metadata_intelligence()
+        if not result.cancelled and not result.failed and (
+            (result.changed and result.importing) or getattr(self, "_metadata_wake_requested", False)
+        ):
+            self.wake_metadata_intelligence()
         self.statusBar().show()
         self.statusBar().showMessage(result.summary(), 10000)
 
@@ -4162,7 +4168,10 @@ class MusicVaultWindow(QMainWindow):
                     or self.library_content_stack.currentIndex() == 0
                 )
             )
-            action.setEnabled(table_active and len(self.selected_track_ids()) == 1)
+            enabled = table_active and len(self.selected_track_ids()) == 1
+            action.setEnabled(enabled)
+            if hasattr(self, "find_art_action"):
+                self.find_art_action.setEnabled(enabled)
 
     def open_metadata_editor(self, *, musicbrainz_tab: bool = False) -> None:
         track_ids = self.selected_track_ids()
@@ -4201,12 +4210,60 @@ class MusicVaultWindow(QMainWindow):
             return
         from music_vault.ui.metadata_editor import MetadataEditorDialog
 
-        dialog = MetadataEditorDialog(self.metadata_service, int(track_id), self)
+        dialog = MetadataEditorDialog(
+            self.metadata_service, int(track_id), self,
+            runtime_policy=self._current_runtime_policy(),
+        )
         dialog.metadata_changed.connect(self.metadata_change_applied)
+        dialog.applied_batch.connect(self.artwork_batch_applied)
         dialog.finished.connect(lambda _result: setattr(self, "_metadata_editor", None))
         self._metadata_editor = dialog
         if musicbrainz_tab:
             dialog.tabs.setCurrentWidget(dialog.musicbrainz_tab)
+        dialog.open()
+
+    def find_album_art_for_group(self, summary: AlbumSummary) -> None:
+        # A canonical album can contain more than one pressing. Ask for an
+        # anchor track, not implicit authority over the entire browser card.
+        rows = query_album_tracks(self.db.conn, summary.key)
+        if not rows:
+            self.statusBar().showMessage("This album has changed. Reopen it to try again.", 5000)
+            return
+        index = 0
+        if len(rows) > 1:
+            labels = [
+                f"{i}. {row['title'] or 'Untitled'} — {row['artist'] or 'Unknown artist'}"
+                + (f" ({row['year']})" if row["year"] else "")
+                for i, row in enumerate(rows, start=1)
+            ]
+            selected, accepted = QInputDialog.getItem(
+                self, "Find album art", "Choose a track to review its edition:",
+                labels, 0, False,
+            )
+            if not accepted or selected not in labels:
+                return
+            index = labels.index(selected)
+        self.find_album_art(int(rows[index]["id"]))
+
+    def find_album_art(self, track_id: int | None) -> None:
+        if track_id is None or self._wait_for_library_scan():
+            return
+        if self._artwork_dialog is not None:
+            self._artwork_dialog.raise_()
+            self._artwork_dialog.activateWindow()
+            return
+        if self.db.get_track(track_id) is None:
+            self.statusBar().showMessage("This track is no longer available.", 5000)
+            return
+        from music_vault.ui.artwork_review import ArtworkReviewDialog
+
+        dialog = ArtworkReviewDialog(
+            self.metadata_service, track_id, self, runtime_policy=self._current_runtime_policy(),
+        )
+        dialog.applied_batch.connect(self.artwork_batch_applied)
+        dialog.finished.connect(lambda _result: setattr(self, "_artwork_dialog", None))
+        dialog.finished.connect(dialog.deleteLater)
+        self._artwork_dialog = dialog
         dialog.open()
 
     def open_metadata_remediation(self) -> None:
@@ -4383,18 +4440,8 @@ class MusicVaultWindow(QMainWindow):
         transport = getattr(self, "windows_transport", None)
         if transport is not None:
             transport.invalidate_metadata()
-        if cover_path and Path(cover_path).exists():
-            pixmap = QPixmap(cover_path)
-
-            if not pixmap.isNull():
-                self.cover_art.setPixmap(
-                    self.rounded_cover_pixmap(pixmap, 72, radius=10.0)
-                )
-                return
-
-        self.cover_art.setPixmap(
-            render_icon_pixmap("music-note", 30, COLORS["text_primary"])
-        )
+        alternatives = display_references(self.db.conn, self.current_track_id, cover_path)
+        self._dock_art.show_source(cover_path, alternatives=alternatives[1:])
 
     def toggle_play(self) -> None:
         if self.player.playbackState() == QMediaPlayer.PlayingState:
@@ -4604,6 +4651,8 @@ class MusicVaultWindow(QMainWindow):
         menu.addSeparator()
         show_folder_action = menu.addAction("Show in Folder")
         show_folder_action.setIcon(ui_icon("folder", 18))
+        artwork_action = menu.addAction("Find album art…")
+        artwork_action.setIcon(ui_icon("albums", 18))
         edit_metadata_action = menu.addAction("Edit Metadata")
         edit_metadata_action.setIcon(ui_icon("metadata", 18))
 
@@ -4619,6 +4668,8 @@ class MusicVaultWindow(QMainWindow):
             self.open_metadata_editor()
         elif action == show_folder_action:
             self.show_track_in_folder(track_id)
+        elif action == artwork_action:
+            self.find_album_art(track_id)
         elif favorite_action is not None and action == favorite_action:
             self.listening_library.toggle_favorite(track_id)
 
@@ -4903,13 +4954,47 @@ class MusicVaultWindow(QMainWindow):
         track = self.db.get_track(track_id)
         if track is None:
             return
-        self.library_table.replace_track(track)
+        self.library_table.replace_track(self._with_cover_sources([track])[0])
         self.apply_now_playing_row_state()
+
+    def artwork_batch_applied(self, results) -> None:
+        changes = {
+            result.track_id: result for result in results
+            if isinstance(result, MetadataChangeResult) and result.changed
+            and "artwork" in result.changed_fields
+        }
+        if not changes:
+            return
+        paths = {
+            snapshot.value("artwork")
+            for result in changes.values() for snapshot in (result.before, result.after)
+        }
+        self.invalidate_browser_data(BrowserInvalidationReason.ARTWORK_REFRESH, artwork_paths=paths)
+        if self.current_view_kind == "albums":
+            self.show_album_browser()
+        elif self.library_table_is_currently_visible():
+            visible = set(self.library_table.source_track_ids()).intersection(changes)
+            if len(visible) > 24:
+                self.refresh_current_view()
+            else:
+                tracks = [track for track_id in visible if (track := self.db.get_track(track_id))]
+                for track in self._with_cover_sources(tracks):
+                    self.library_table.replace_track(track)
+                self.apply_now_playing_row_state()
+        if self.current_track_id in changes:
+            self.set_cover_art(changes[self.current_track_id].after.value("artwork"))
+            if self.party_mode_window is not None and self.party_mode_active:
+                self.party_mode_window.refresh_from_host(force=True)
+        self.listening.refresh_queue()
+        self.write_app_status()
 
     def metadata_change_applied(self, result: MetadataChangeResult) -> None:
         if not isinstance(result, MetadataChangeResult) or not result.changed:
             return
         changed = set(result.changed_fields)
+        if changed == {"artwork"}:
+            self.artwork_batch_applied((result,))
+            return
         old_artwork = result.before.value("artwork")
         new_artwork = result.after.value("artwork")
         if "artwork" in changed:
@@ -5367,6 +5452,7 @@ class MusicVaultWindow(QMainWindow):
             self.confirm_enable_artist_photos()
             return
         self.config["artist_image_fetch_enabled"] = False
+        self._portrait_scan.cancel_all()
         self.artist_image_service.cancel_all()
         self._pending_artist_image_keys.clear()
         self._reset_abandoned_artist_image_states()
@@ -5399,11 +5485,11 @@ class MusicVaultWindow(QMainWindow):
         )
         if answer != QMessageBox.Yes:
             return
-        for item in self.artist_browser_model.items():
-            if item.artwork_path:
-                self.thumbnail_cache.invalidate_source(item.artwork_path)
-        self.artist_image_service.clear_cache()
-        self._pending_artist_image_keys.clear()
+        if not self._clear_portraits():
+            return
+        self.thumbnail_cache.invalidate_sources(
+            item.artwork_path for item in self.artist_browser_model.items() if item.artwork_path
+        )
         for item in self.artist_browser_model.items():
             self.artist_browser_model.replace_item(
                 item.key,
@@ -5602,6 +5688,10 @@ class MusicVaultWindow(QMainWindow):
         self.settings_discogs_token.clear()
         self.config["metadata_discogs_enabled"] = False
         self.config["metadata_fill_missing_artwork_enabled"] = False
+        self.config["metadata_upgrade_source_thumbnails_enabled"] = False
+        self.settings_metadata_discogs.setChecked(False)
+        self.settings_metadata_artwork.setChecked(False)
+        self.settings_thumbnail_upgrade.setChecked(False)
         self.save_config()
         self.refresh_metadata_intelligence_status()
         self.write_app_status()
@@ -5641,7 +5731,7 @@ class MusicVaultWindow(QMainWindow):
         self.metadata_intelligence_tasks.submit("discogs_connection", request)
 
     def wake_metadata_intelligence(self) -> None:
-        if getattr(self, "_library_scan", None) is not None:
+        if getattr(self, "_metadata_closing", False) or getattr(self, "_close_after_sync", False):
             return
         if not MusicVaultWindow._current_runtime_policy(
             self
@@ -5649,18 +5739,34 @@ class MusicVaultWindow(QMainWindow):
             return
         settings = normalize_metadata_intelligence_settings(self.config)
         if not settings["metadata_intelligence_enabled"]:
+            self._metadata_wake_requested = False
             return
-        if self.metadata_intelligence_tasks.pending_count:
+        if getattr(self, "_library_scan", None) is not None or self.metadata_intelligence_tasks.pending_count:
+            # One follow-up for any number of arrivals during a connection
+            # test, existing-library job, import or active automatic run.
+            self._metadata_wake_requested = True
             return
-        record_provider_task_dispatch()
-        self.metadata_intelligence_tasks.submit(
-            "metadata_automatic_imports",
-            lambda cancel: self.metadata_intelligence_service.process_automatic_queue(
-                cancel_event=cancel
-            ),
-        )
+        self._metadata_wake_requested = False
+        try:
+            record_provider_task_dispatch()
+            self.metadata_intelligence_tasks.submit(
+                "metadata_automatic_imports",
+                lambda cancel: self.metadata_intelligence_service.process_automatic_queue(
+                    cancel_event=cancel
+                ),
+            )
+        except RuntimeError:
+            # No credentials, provider details or library names in diagnostics.
+            # Work remains durable; retry on the next explicit wake, not a loop.
+            self.statusBar().showMessage("Album details will be checked later.", 5000)
 
     def on_metadata_intelligence_task_completed(self, result: MetadataTaskResult) -> None:
+        if self._metadata_closing:
+            return
+        # MetadataTaskRunner removes the completed request before this slot.
+        # Re-enter through policy and consent, never directly resubmit a callback.
+        if self._metadata_wake_requested and not self.metadata_intelligence_tasks.pending_count:
+            self.wake_metadata_intelligence()
         if result.kind == "discogs_connection":
             if result.error:
                 self.discogs_provider_status.setText(
@@ -5680,6 +5786,10 @@ class MusicVaultWindow(QMainWindow):
             return
         if result.kind in {"metadata_existing_library", "metadata_automatic_imports"}:
             self.refresh_metadata_intelligence_status()
+            if result.kind == "metadata_automatic_imports" and result.value is not None and not (
+                getattr(result.value, "processed", 0) or getattr(result.value, "artwork_updated", 0)
+            ):
+                return
             self.invalidate_browser_data(BrowserInvalidationReason.METADATA_ENRICHMENT)
             self.refresh_current_view()
             if self.current_track_id is not None:
@@ -5691,6 +5801,14 @@ class MusicVaultWindow(QMainWindow):
                     if self.party_mode_window is not None and self.party_mode_active:
                         self.party_mode_window.refresh_from_host(force=True)
             self.write_app_status()
+
+    def _update_thumbnail_upgrade_control(self) -> None:
+        self.settings_thumbnail_upgrade.setEnabled(
+            self._provider_work_allowed()
+            and self.settings_metadata_intelligence.isChecked()
+            and self.settings_metadata_discogs.isChecked()
+            and self.settings_metadata_artwork.isChecked()
+        )
 
     def on_metadata_intelligence_setting_clicked(self, checked: bool) -> None:
         if not checked:
@@ -5966,6 +6084,11 @@ class MusicVaultWindow(QMainWindow):
                         discogs_enabled
                         and self.settings_metadata_artwork.isChecked()
                     )
+                ),
+                "metadata_upgrade_source_thumbnails_enabled": (
+                    persisted_intelligence_settings["metadata_upgrade_source_thumbnails_enabled"]
+                    if provider_settings_deferred
+                    else self.settings_thumbnail_upgrade.isChecked()
                 ),
                 "metadata_scan_existing_after_setup": bool(
                     intelligence_enabled
@@ -6320,6 +6443,10 @@ class MusicVaultWindow(QMainWindow):
                 "metadata_fill_missing_artwork_enabled",
             ),
             (
+                "settings_thumbnail_upgrade",
+                "metadata_upgrade_source_thumbnails_enabled",
+            ),
+            (
                 "settings_metadata_scan_existing",
                 "metadata_scan_existing_after_setup",
             ),
@@ -6333,6 +6460,8 @@ class MusicVaultWindow(QMainWindow):
                 widget.setChecked(bool(intelligence_settings[key]))
             finally:
                 widget.blockSignals(previous)
+        if hasattr(self, "settings_thumbnail_upgrade"):
+            self._update_thumbnail_upgrade_control()
         party_settings = normalize_party_mode_settings(self.config)
         party_controls = (
             (
@@ -6446,12 +6575,15 @@ class MusicVaultWindow(QMainWindow):
                 )
             event.ignore()
             return
+        self._metadata_closing = True
+        self._metadata_wake_requested = False
         transport = getattr(self, "windows_transport", None)
         if transport is not None and not transport.close():
             event.ignore()
             QTimer.singleShot(100, self.close)
             return
         self._recovery.close()
+        self._portrait_scan.close()
         self.metadata_intelligence_tasks.close()
         history = getattr(self, "listening_history", None)
         if history is not None:

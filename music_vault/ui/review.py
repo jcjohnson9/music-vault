@@ -1265,22 +1265,16 @@ def _write_synthetic_intelligence_png(path: Path, color: str) -> None:
     from PySide6.QtGui import QColor, QImage
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    image = QImage(24, 24, QImage.Format.Format_RGB32)
+    image = QImage(600, 600, QImage.Format.Format_RGB32)
     image.fill(QColor(color))
     if not image.save(str(path), "PNG"):
         raise ReviewPlanError("Synthetic metadata-intelligence artwork could not be created.")
 
 
-@dataclass(frozen=True)
-class _SyntheticIntelligenceArtworkRecord:
-    path: Path
-    provider_page_url: str
-
-
 class _SyntheticIntelligenceArtworkStore:
     """Gap-aware fake store; it never performs network retrieval."""
 
-    def __init__(self, record: _SyntheticIntelligenceArtworkRecord) -> None:
+    def __init__(self, record) -> None:
         self.record = record
         self.calls: list[tuple[object, dict[str, object]]] = []
 
@@ -1360,8 +1354,8 @@ class _SyntheticIntelligenceDiscogs:
                 provider_page_url=f"https://www.discogs.com/release/{identity}",
                 release_id=identity,
                 image_type="front",
-                width=24,
-                height=24,
+                width=600,
+                height=600,
             )
         return ProviderReleaseCandidate(
             provider="discogs",
@@ -1486,6 +1480,13 @@ def validate_metadata_intelligence_review_behaviors(
     _write_synthetic_intelligence_mp3(artwork_gap_media)
     _write_synthetic_intelligence_png(existing_artwork, "#22aa66")
     _write_synthetic_intelligence_png(replacement_artwork, "#805cff")
+    from music_vault.metadata.artwork import prepare_local_artwork, store_art_bytes
+    from music_vault.metadata.discogs_artwork import DiscogsArtworkRecord
+
+    prepared = prepare_local_artwork(replacement_artwork)
+    replacement_artwork = store_art_bytes(
+        replacement_artwork.parent, prepared.sha256 + prepared.extension, prepared.data,
+    )
 
     from music_vault.metadata.tag_writer import (
         SafeTagWriter,
@@ -1556,9 +1557,11 @@ def validate_metadata_intelligence_review_behaviors(
     discogs = _SyntheticIntelligenceDiscogs()
     musicbrainz = _SyntheticIntelligenceMusicBrainz()
     artwork_store = _SyntheticIntelligenceArtworkStore(
-        _SyntheticIntelligenceArtworkRecord(
-            path=replacement_artwork,
-            provider_page_url="https://www.discogs.com/release/71007",
+        DiscogsArtworkRecord(
+            replacement_artwork, "71007", prepared.sha256, prepared.mime_type,
+            prepared.width, prepared.height, "https://i.discogs.com/synthetic-71007.png",
+            "https://i.discogs.com/synthetic-71007.png", "https://www.discogs.com/release/71007",
+            "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z",
         )
     )
     tag_writer = _ReviewTagWriter()

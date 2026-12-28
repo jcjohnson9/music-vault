@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import math
+import os
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from PySide6.QtCore import QObject, QRunnable, QSize, QThreadPool, Qt, Signal, Slot
-from PySide6.QtGui import QImage, QImageReader, QPixmap
+from PySide6.QtCore import QEvent, QObject, QRunnable, QThreadPool, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QImage, QPixmap
+
+from music_vault.ui.artwork_display import compose_sleeve, normalized_dpr, read_artwork, sleeve_pixmap
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,6 +19,7 @@ class ThumbnailKey:
     logical_size: int
     dpr: float
     crop: str = "square"
+    alternatives: tuple[str, ...] = ()
 
     @property
     def physical_size(self) -> int:
@@ -36,14 +40,14 @@ class ThumbnailCacheStats:
     pending: int
 
 
-def _normalized_dpr(value: float) -> float:
-    try:
-        dpr = float(value)
-    except (TypeError, ValueError, OverflowError):
-        dpr = 1.0
-    if not math.isfinite(dpr) or dpr <= 0:
-        dpr = 1.0
-    return round(min(dpr, 4.0), 2)
+def _source_name(source: str | Path) -> str:
+    # Lexical only: resolving a path on the GUI thread performs disk I/O
+    # and can hide redirected paths from the worker's local-file checks.
+    return os.path.normcase(str(Path(source).absolute()))
+
+
+def _sources(source, alternatives) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(_source_name(item) for item in (source, *alternatives) if item))
 
 
 def make_thumbnail_key(
@@ -51,6 +55,8 @@ def make_thumbnail_key(
     logical_size: int,
     dpr: float,
     crop: str = "square",
+    *,
+    alternatives: Iterable[str | Path] = (),
 ) -> ThumbnailKey:
     size = int(logical_size)
     if size <= 0:
@@ -58,42 +64,27 @@ def make_thumbnail_key(
     crop_mode = str(crop).strip().lower()
     if crop_mode not in {"square", "portrait"}:
         raise ValueError("Thumbnail crop must be 'square' or 'portrait'.")
-    path = Path(source).expanduser().resolve(strict=False)
-    return ThumbnailKey(str(path), size, _normalized_dpr(dpr), crop_mode)
+    paths = _sources(source, alternatives if crop_mode == "square" else ())
+    if not paths:
+        raise ValueError("Thumbnail source required.")
+    return ThumbnailKey(paths[0], size, normalized_dpr(dpr), crop_mode, paths[1:])
 
 
 def _decode_thumbnail(key: ThumbnailKey) -> tuple[QImage, str | None]:
-    path = Path(key.source)
-    if not path.is_file():
-        return QImage(), "missing"
-
-    reader = QImageReader(str(path))
-    reader.setAutoTransform(True)
-    source_size = reader.size()
-    target = key.physical_size
-    if source_size.isValid() and source_size.width() > 0 and source_size.height() > 0:
-        factor = target / min(source_size.width(), source_size.height())
-        scaled_size = QSize(
-            max(target, int(math.ceil(source_size.width() * factor))),
-            max(target, int(math.ceil(source_size.height() * factor))),
-        )
-        reader.setScaledSize(scaled_size)
-
-    image = reader.read()
-    if image.isNull():
-        return QImage(), "decode_failed"
-
-    scaled = image.scaled(
-        QSize(target, target),
-        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-        Qt.TransformationMode.SmoothTransformation,
-    )
-    left = max(0, (scaled.width() - target) // 2)
-    top = max(0, (scaled.height() - target) // 2)
-    cropped = scaled.copy(left, top, target, target)
-    if cropped.isNull():
-        return QImage(), "decode_failed"
-    return cropped.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied), None
+    portrait = key.crop == "portrait"
+    reason = "missing"
+    for source in (key.source, *key.alternatives):
+        try:
+            image = read_artwork(source, key.physical_size, portrait=portrait, report_missing=True)
+        except FileNotFoundError:
+            continue
+        if image.isNull():
+            reason = "decode_failed"
+            continue
+        if key.crop != "master":
+            image = compose_sleeve(image, key.physical_size, portrait=portrait)
+        return image, None
+    return QImage(), reason
 
 
 class _DecodeSignals(QObject):
@@ -126,6 +117,8 @@ class ThumbnailCache(QObject):
 
     thumbnail_ready = Signal(object, object, int)
     thumbnail_failed = Signal(object, str, int)
+    master_ready = Signal(object, object)
+    master_invalidated = Signal(object)
 
     def __init__(
         self,
@@ -212,8 +205,12 @@ class ThumbnailCache(QObject):
         *,
         crop: str = "square",
         generation: int | None = None,
+        alternatives: Iterable[str | Path] = (),
     ) -> ThumbnailKey:
-        key = make_thumbnail_key(source, logical_size, dpr, crop)
+        key = make_thumbnail_key(source, logical_size, dpr, crop, alternatives=alternatives)
+        return self.request_key(key, generation=generation)
+
+    def request_key(self, key: ThumbnailKey, *, generation: int | None = None) -> ThumbnailKey:
         if self._closed:
             return key
         token = self._generation if generation is None else int(generation)
@@ -221,7 +218,9 @@ class ThumbnailCache(QObject):
         cached = self.peek(key)
         if cached is not None:
             self._hits += 1
-            if token == self._generation:
+            if key.crop == "master":
+                self.master_ready.emit(key, cached)
+            elif token == self._generation:
                 self.thumbnail_ready.emit(key, cached, token)
             return key
         pending = self._pending.get(key)
@@ -233,7 +232,8 @@ class ThumbnailCache(QObject):
         self._next_request_id += 1
         request_id = self._next_request_id
         self._pending[key] = (request_id, {token})
-        self._pool.start(_DecodeTask(key, request_id, self._signals))
+        # Active playback should not queue behind a long scroll through albums.
+        self._pool.start(_DecodeTask(key, request_id, self._signals), 1 if key.crop == "master" else 0)
         return key
 
     def request_visible(
@@ -273,6 +273,9 @@ class ThumbnailCache(QObject):
         self._decodes += 1
         if error or image.isNull():
             self._failures += 1
+            if key.crop == "master":
+                self.master_ready.emit(key, QPixmap())
+                return
             for token in observers:
                 if token == self._generation:
                     self.thumbnail_failed.emit(key, error or "decode_failed", token)
@@ -280,9 +283,12 @@ class ThumbnailCache(QObject):
 
         pixmap = QPixmap.fromImage(image)
         pixmap.setDevicePixelRatio(key.dpr)
-        byte_count = max(1, pixmap.width() * pixmap.height() * 4)
+        byte_count = pixmap.width() * pixmap.height() * max(4, (pixmap.depth() + 7) // 8)
         if byte_count <= self.max_bytes:
             self._insert(key, pixmap, byte_count)
+        if key.crop == "master":
+            self.master_ready.emit(key, pixmap)
+            return
         for token in observers:
             if token == self._generation:
                 self.thumbnail_ready.emit(key, pixmap, token)
@@ -299,17 +305,24 @@ class ThumbnailCache(QObject):
             self._evictions += 1
 
     def invalidate_source(self, source: str | Path) -> int:
-        normalized = str(Path(source).expanduser().resolve(strict=False))
+        return self.invalidate_sources((source,))
+
+    def invalidate_sources(self, sources: Iterable[str | Path]) -> int:
+        """Visit the bounded cache once even for a library-wide rescan."""
+        paths = {_source_name(source) for source in sources if source}
+        if not paths:
+            return 0
         removed = 0
-        for key in tuple(self._cache):
-            if key.source != normalized:
+        for key in set(self._cache).union(self._pending):
+            if key.source not in paths and paths.isdisjoint(key.alternatives):
                 continue
-            _pixmap, byte_count = self._cache.pop(key)
-            self._bytes_used -= byte_count
-            removed += 1
-        for key in tuple(self._pending):
-            if key.source == normalized:
-                self._pending.pop(key, None)
+            self._pending.pop(key, None)
+            existing = self._cache.pop(key, None)
+            if existing is not None:
+                self._bytes_used -= existing[1]
+                removed += 1
+        # An evicted master can still be on screen.
+        self.master_invalidated.emit(paths)
         return removed
 
     def clear(self) -> None:
@@ -324,3 +337,81 @@ class ThumbnailCache(QObject):
         self._pool.clear()
         self._pending.clear()
         self.clear()
+
+
+class MasterBinding(QObject):
+    """Share one bounded raw master between now playing, Party and Windows.
+
+    Match on the full ordered reference set rather than a browser generation:
+    navigating away from the grid must not cancel active player artwork.
+    """
+
+    changed = Signal(object)
+
+    def __init__(self, cache: ThumbnailCache, parent):
+        super().__init__(parent)
+        self.cache = cache
+        self.key: ThumbnailKey | None = None
+        self._refresh = QTimer(self)
+        self._refresh.setSingleShot(True)
+        self._refresh.timeout.connect(self.refresh)
+        cache.master_ready.connect(self._ready)
+        cache.master_invalidated.connect(self._invalidate)
+
+    def set_sources(self, paths, *, edge: int = 1536):
+        sources = _sources(None, paths)
+        key = ThumbnailKey(sources[0], min(2048, max(1536, edge)), 1.0, "master", sources[1:]) if sources else None
+        self._refresh.stop()
+        self.key = key
+        if key is None or self.cache.peek(key) is None:
+            self.changed.emit(QPixmap())
+        self.refresh()
+
+    def refresh(self):
+        if self.key is not None:
+            current = self.cache.peek(self.key)
+            if current is not None:
+                self.changed.emit(current)
+            else:
+                self.cache.request_key(self.key)
+
+    def _ready(self, key, pixmap):
+        if key == self.key:
+            self.changed.emit(pixmap)
+
+    def _invalidate(self, sources):
+        if self.key and (self.key.source in sources or not sources.isdisjoint(self.key.alternatives)):
+            self.changed.emit(QPixmap())
+            # One re-request after this GUI turn. A new track or close can
+            # supersede this invalidation before we touch the disk again.
+            self._refresh.start(0)
+
+    def clear(self):
+        self._refresh.stop()
+        self.key = None
+
+
+class SleeveBinding(QObject):
+    """DPR-aware label that never displays the last track during a new request."""
+
+    def __init__(self, cache, label, size, *, radius=0.0, placeholder):
+        super().__init__(label)
+        self.label, self.size = label, size
+        self.radius, self.placeholder = radius, placeholder
+        self.master = MasterBinding(cache, self)
+        self.master.changed.connect(self._render)
+        label.installEventFilter(self)
+        label.setPixmap(placeholder)
+
+    def show_source(self, path, *, alternatives=()):
+        self.master.set_sources((path, *alternatives))
+
+    def _render(self, pixmap):
+        self.label.setPixmap(self.placeholder if pixmap.isNull() else sleeve_pixmap(
+            pixmap, self.size, dpr=self.label.devicePixelRatioF(), radius=self.radius,
+        ))
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.DevicePixelRatioChange:
+            self.master.refresh()
+        return False

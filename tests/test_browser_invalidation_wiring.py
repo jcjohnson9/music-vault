@@ -47,8 +47,8 @@ def test_album_artwork_invalidation_does_not_advance_global_artist_generation():
 
     class ThumbnailCache:
         @staticmethod
-        def invalidate_source(source):
-            invalidated_sources.append(source)
+        def invalidate_sources(sources):
+            invalidated_sources.extend(sources)
 
         @staticmethod
         def advance_generation():
@@ -71,3 +71,6 @@ def test_album_artwork_invalidation_does_not_advance_global_artist_generation():
     MusicVaultWindow.invalidate_browser_data(owner, "artwork_refresh")
 
     assert invalidated_sources == ["first-cover.png"]
+    invalidated_sources.clear()
+    MusicVaultWindow.invalidate_browser_data(owner, "artwork_refresh", artwork_paths=("changed.png",))
+    assert invalidated_sources == ["changed.png"]
