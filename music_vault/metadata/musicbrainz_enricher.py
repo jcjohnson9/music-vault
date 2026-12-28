@@ -5,9 +5,10 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
-import requests
+if TYPE_CHECKING:
+    import requests
 
 from music_vault.core.runtime_policy import runtime_policy_for
 from music_vault.metadata.artist_images import validate_public_url
@@ -176,6 +177,8 @@ class MusicBrainzProvider:
         if not runtime_policy_for().allows_provider_construction(token_backed=False):
             raise MetadataProviderError("provider_work_deferred")
         if self.session is None:
+            import requests
+
             self.session = requests.Session()
             self.session.trust_env = False
         return self.session
@@ -201,6 +204,8 @@ class MusicBrainzProvider:
         # Enforce migration/acceptance quiescence before rate limiting or URL
         # validation can reach the resolver.
         session = self._network_session()
+        import requests
+
         self.rate_limiter.wait(cancel_event)
         endpoint = validate_public_url(
             MUSICBRAINZ_ENDPOINT,

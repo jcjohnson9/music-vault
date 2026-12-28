@@ -5,6 +5,7 @@ from typing import Mapping
 
 from music_vault.core.paths import discogs_token_path
 from music_vault.core.runtime_policy import runtime_policy_for
+from music_vault.core.settings_store import remove_credential, write_credential
 
 
 METADATA_INTELLIGENCE_CONSENT_VERSION = 1
@@ -114,13 +115,7 @@ class DiscogsTokenStore:
             raise ValueError("Enter a personal Discogs token before saving.")
         if "\n" in value or "\r" in value or len(value) > 512:
             raise ValueError("The Discogs token format is invalid.")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_name(f"{self.path.name}.tmp")
-        temporary.write_text(value + "\n", encoding="utf-8")
-        temporary.replace(self.path)
+        write_credential(self.path, value + "\n", runtime_policy_for())
 
     def remove(self) -> bool:
-        if not self.path.exists():
-            return False
-        self.path.unlink()
-        return True
+        return remove_credential(self.path, runtime_policy_for())

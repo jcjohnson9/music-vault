@@ -27,6 +27,8 @@ NOW_PLAYING_ROLE = TRACK_ID_ROLE + 1
 
 def normalize_track_text(value: str) -> str:
     """Literal, accent-insensitive local matching; never a regular expression."""
+    if isinstance(value, str) and value.isascii():
+        return value.casefold()
     return "".join(
         char for char in unicodedata.normalize("NFKD", str(value).casefold())
         if not unicodedata.combining(char)

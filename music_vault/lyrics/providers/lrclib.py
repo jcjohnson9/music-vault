@@ -10,10 +10,11 @@ import socket
 import threading
 import unicodedata
 from collections.abc import Mapping, Sequence
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-import requests
+if TYPE_CHECKING:
+    import requests
 
 from music_vault.core.runtime_policy import runtime_policy_for
 from music_vault.version import APP_NAME, APP_VERSION, PROJECT_URL
@@ -131,12 +132,16 @@ class SafeLyricsTransport:
         if not runtime_policy_for().allows_provider_construction(token_backed=False):
             raise LyricsUnavailableError("provider_work_deferred")
         if self.session is None:
+            import requests
+
             self.session = requests.Session()
             self.session.trust_env = False
         return self.session
 
     @staticmethod
     def _read_limited(response: Any) -> bytes:
+        import requests
+
         length = response.headers.get("Content-Length")
         if length:
             try:
@@ -168,6 +173,8 @@ class SafeLyricsTransport:
             "Accept": "application/json",
         }
         session = self._network_session()
+        import requests
+
         prepared = session.prepare_request(requests.Request("GET", url, params=params, headers=headers))
         current_url = str(prepared.url)
         for redirect_count in range(MAX_REDIRECTS + 1):

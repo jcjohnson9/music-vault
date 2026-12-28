@@ -60,6 +60,8 @@ def test_mute_survives_party_and_slider_without_changing_gain(isolated_ui_window
 
 def test_reveal_never_creates_configured_or_legacy_folder(isolated_ui_window, monkeypatch):
     w = isolated_ui_window.window
+    w.settings_btn.click()
+    assert w.pages.currentWidget() is w.settings_page
     folder = Path(w.config["download_folder"])
     opened = []
     monkeypatch.setattr(app.QDesktopServices, "openUrl", lambda url: opened.append(Path(url.toLocalFile())) or True)
@@ -195,6 +197,8 @@ def test_per_run_summary_never_confuses_private_with_download_failure():
 
 def test_sync_files_show_actual_copy_and_do_not_revive_cleared_failures(isolated_ui_window, monkeypatch):
     w = isolated_ui_window.window
+    w.sync_btn_nav.click()
+    assert w.pages.currentWidget() is w.sync_page
     track = w.db.get_track(isolated_ui_window.track_ids[0])
     center = w.sync_center
     center.set_source_detail({"id": 1, "failed_count": 7, "unresolved_failure_count": 0},

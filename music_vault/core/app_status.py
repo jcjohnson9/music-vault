@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import dataclass
+from tempfile import NamedTemporaryFile
 from datetime import datetime, timezone
 from pathlib import Path
 
 from music_vault.version import APP_VERSION, RELEASE_CHANNEL
 
 from .ffmpeg import discover_ffmpeg
-from .acquisition_runtime import acquisition_readiness
+from .library_availability import _probe
+from .acquisition_runtime import AcquisitionReadiness, acquisition_readiness
 from .acquisition_diagnostics import AcquisitionDiagnostic, AcquisitionReason, AcquisitionStage
 from .paths import (
     app_status_path,
@@ -105,20 +109,49 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _count(db, query: str) -> int:
+def _count(db, query: str) -> int | None:
     try:
         row = db.conn.execute(query).fetchone()
         return int(row[0]) if row else 0
     except Exception:
-        return 0
+        return None
 
 
-def _missing_track_count(db) -> int:
+def missing_count(paths) -> int | None:
+    """A transient access error is not evidence that files are missing."""
+    count = 0
+    directories = {}
     try:
-        rows = db.conn.execute("SELECT path FROM tracks").fetchall()
+        for path in paths:
+            state = _probe(Path(path), directories)
+            if state == "missing":
+                count += 1
+            elif state != "available":
+                return None
+    except (OSError, TypeError, ValueError):
+        return None
+    return count
+
+
+def _missing_track_count(db) -> int | None:
+    try:
+        return missing_count(row[0] for row in db.conn.execute("SELECT path FROM tracks"))
     except Exception:
-        return 0
-    return sum(1 for row in rows if not Path(row["path"]).is_file())
+        return None
+
+
+@dataclass(frozen=True)
+class HealthSnapshot:
+    """Only diagnostics, never inputs to an actual download decision."""
+
+    ffmpeg_ready: bool = False
+    acquisition: AcquisitionReadiness = AcquisitionReadiness(False)
+    tools_pending: bool = True
+    files_pending: bool = True
+    missing: int | None = None
+    files_checked_at: str | None = None
+    browser_albums: int | None = None
+    browser_artists: int | None = None
 
 
 def _media_quality_summary(db) -> dict[str, int]:
@@ -156,12 +189,13 @@ def _media_quality_summary(db) -> dict[str, int]:
     }
 
 
-def _api_ready() -> bool:
-    if not runtime_policy_for().secrets_allowed:
+def _api_ready(db=None) -> bool:
+    if runtime_policy_for(db).startup_provider_work_deferred:
         return False
     try:
-        return bool(youtube_api_key_path().read_text(encoding="utf-8", errors="ignore").strip())
-    except Exception:
+        path = youtube_api_key_path()
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
         return False
 
 
@@ -257,6 +291,11 @@ def _merge_section(payload: dict, section: str, values) -> None:
             values = _sanitize_sync_values(values)
         elif section == "playback":
             values = _sanitize_playback_values(values)
+        elif section == "health":
+            values = {
+                key: value for key, value in values.items()
+                if key in {"api_ready", "ffmpeg_ready", "ok"} and type(value) is bool
+            }
         payload[section].update(values)
 
 
@@ -318,19 +357,42 @@ def _sanitize_sync_values(values: dict) -> dict:
     return sanitized
 
 
-def write_app_status(db, config, extra=None) -> Path:
-    """Atomically write the stable, secret-free external app status document."""
-    root = project_root()
-    resolved_data_dir = data_dir()
+def library_counts(db) -> dict:
+    return {
+        "track_count": _count(db, "SELECT COUNT(*) FROM tracks"),
+        "playlist_count": _count(db, "SELECT COUNT(*) FROM playlists"),
+        "album_count": _count(
+            db, "SELECT COUNT(DISTINCT NULLIF(TRIM(album), '')) FROM tracks"
+        ),
+        "artist_count": _count(
+            db, "SELECT COUNT(DISTINCT NULLIF(TRIM(artist), '')) FROM tracks"
+        ),
+        **_media_quality_summary(db),
+    }
+
+
+def write_app_status(
+    db, config, extra=None, *, snapshot: HealthSnapshot | None = None,
+    counts: dict | None = None,
+) -> Path:
+    """Write aggregate status. Standalone callers still get synchronous checks."""
     status_file = app_status_path()
-    database = Path(getattr(db, "db_path", default_database_path())).resolve()
-    downloads = (
-        config.get("download_folder") if isinstance(config, dict) else None
-    ) or default_downloads_dir()
-    api_ready = _api_ready()
-    ffmpeg_ready = _ffmpeg_ready(config)
-    acquisition = acquisition_readiness()
     runtime_policy = runtime_policy_for(db)
+    api_ready = not runtime_policy.startup_provider_work_deferred and _api_ready()
+    if snapshot is None:
+        missing = _missing_track_count(db)
+        snapshot = HealthSnapshot(
+            ffmpeg_ready=_ffmpeg_ready(config),
+            acquisition=acquisition_readiness(),
+            tools_pending=False, files_pending=False,
+            missing=missing, files_checked_at=_utc_now() if missing is not None else None,
+        )
+    acquisition = snapshot.acquisition
+    ffmpeg_ready = snapshot.ffmpeg_ready
+    sync_ready = api_ready and ffmpeg_ready and acquisition.ready and not snapshot.tools_pending
+    if counts is None:
+        counts = library_counts(db)
+    library_ready = counts.get("track_count") is not None
 
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -339,7 +401,12 @@ def write_app_status(db, config, extra=None) -> Path:
         "release_channel": RELEASE_CHANNEL,
         "updated_at": _utc_now(),
         "health": {
-            "ok": api_ready and ffmpeg_ready and acquisition.ready,
+            # Preserve the original combined readiness field for existing readers.
+            "ok": sync_ready,
+            "sync_ready": sync_ready,
+            "local_library_ready": library_ready,
+            "checking": snapshot.tools_pending or snapshot.files_pending,
+            "tools_pending": snapshot.tools_pending,
             "api_ready": api_ready,
             "ffmpeg_ready": ffmpeg_ready,
             "acquisition_components_ready": acquisition.ready,
@@ -347,16 +414,17 @@ def write_app_status(db, config, extra=None) -> Path:
         },
         "acquisition": acquisition.public_summary(),
         "library": {
-            "track_count": _count(db, "SELECT COUNT(*) FROM tracks"),
-            "playlist_count": _count(db, "SELECT COUNT(*) FROM playlists"),
-            "album_count": _count(
-                db, "SELECT COUNT(DISTINCT NULLIF(TRIM(album), '')) FROM tracks"
-            ),
-            "artist_count": _count(
-                db, "SELECT COUNT(DISTINCT NULLIF(TRIM(artist), '')) FROM tracks"
-            ),
-            "missing_track_count": _missing_track_count(db),
-            **_media_quality_summary(db),
+            **{key: counts.get(key) for key in (
+                "track_count", "playlist_count", "album_count", "artist_count",
+                "quality_best_original_count", "quality_mp3_compatibility_count",
+                "quality_legacy_youtube_mp3_count", "quality_local_original_count",
+                "quality_unknown_count",
+            ) if type(counts.get(key)) in (int, type(None))},
+            "missing_track_count": snapshot.missing,
+            "availability_pending": snapshot.files_pending,
+            "availability_checked_at": snapshot.files_checked_at,
+            "album_card_count": snapshot.browser_albums,
+            "artist_card_count": snapshot.browser_artists,
         },
         "playback": {
             "currently_playing": None,
@@ -382,12 +450,7 @@ def write_app_status(db, config, extra=None) -> Path:
         **runtime_policy.status_fields(),
         **_metadata_intelligence_summary(db, config),
         "paths": {
-            "project_root": str(root),
-            "data_dir": str(resolved_data_dir),
-            "database": str(database),
-            "downloads": str(Path(downloads).resolve()),
-            "config": str(config_path()),
-            "status_file": str(status_file),
+            **dict.fromkeys(PRIVATE_PATH_FIELDS),
             "path_resolution_source": path_resolution_source(),
         },
     }
@@ -414,18 +477,22 @@ def write_app_status(db, config, extra=None) -> Path:
             if field in extra:
                 payload[field] = extra[field]
 
-    # Keep the established paths object and key names for compatibility, but
-    # never publish personal filesystem locations. This final enforcement is
-    # intentionally after all optional merging so callers cannot override it.
-    for field in PRIVATE_PATH_FIELDS:
-        payload["paths"][field] = None
-
-    resolved_data_dir.mkdir(parents=True, exist_ok=True)
-    temporary = status_file.with_name(f"{status_file.name}.tmp")
-    temporary.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-    temporary.replace(status_file)
+    # Keep writers independent. A shared .tmp filename can corrupt status when
+    # two windows close together or an earlier process was interrupted.
+    status_file.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=status_file.parent,
+            prefix=f".{status_file.name}.", suffix=".tmp", delete=False,
+        ) as stream:
+            temp_path = Path(stream.name)
+            json.dump(payload, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+        os.replace(temp_path, status_file)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
     return status_file
 
 

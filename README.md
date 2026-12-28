@@ -67,6 +67,25 @@ or a new addition expires Undo. “Add to queue” appends in FIFO order, and th
 original playback context resumes after queued tracks finish. Search and
 navigation do not start synchronization or metadata-provider work.
 
+The Library opens first. Sync Center and Settings are built when you visit
+them. You can type into search while the local index builds. Folder imports
+and embedded artwork scans run in the background; **Stop** finishes the
+current item and keeps the work already saved.
+
+Settings → YouTube Sync shows whether a key is stored, never its value.
+Use **Save Key** to add or replace it and **Remove Key** to clear it.
+**Save Settings** does not change the key. The previous valid configuration
+is kept in a private, sanitized `music_vault_config.json.bak`. Recovery
+does not automatically re-enable providers or tag writing.
+
+App Status is local runtime data. `health.local_library_ready` describes
+the local catalogue, separate from optional `sync_ready` and the last sync
+outcome. `health.checking` means background checks are pending. A null
+`missing_track_count` means the check has not finished or storage could
+not be verified, not that every file is present. Album/artist counts refer
+to distinct labels; `album_card_count` and `artist_card_count` are the
+grouped browser totals. Playback updates never trigger provider requests.
+
 Right-click a song and choose **Show in Folder** to open its containing folder
 in File Explorer (also available in playlist, album, and artist track views).
 New downloads from saved YouTube sources use separate playlist-named folders

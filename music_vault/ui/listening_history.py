@@ -19,14 +19,30 @@ class ListeningHistoryBridge(QObject):
         self.player = host.player
         self.observer = ListeningHistoryObserver(
             store.save_event, monotonic=monotonic, utc_now=utc_now,
-            changed=self.changed.emit, degraded=self.degraded.emit,
+            changed=self.changed.emit, degraded=self._history_state,
         )
+        self._retry = QTimer(self)
+        self._retry.setSingleShot(True)
+        self._retry.timeout.connect(self._retry_pending)
         self._connections = []
         self._intents = []
         self._row = None
         self._context = None
         self._closed = False
         self._empty_check_generation = None
+
+    def _history_state(self, degraded, code):
+        if degraded and not self._closed and not self._retry.isActive():
+            self._retry.start(350)
+        elif not degraded:
+            self._retry.stop()
+        self.degraded.emit(degraded, code)
+
+    def _retry_pending(self):
+        if not self._closed:
+            self.observer.retry_pending()
+            if self.observer.pending_count:
+                self._retry.start(min(10000, max(350, self._retry.interval() * 2)))
 
     @property
     def run_id(self):
@@ -164,5 +180,6 @@ class ListeningHistoryBridge(QObject):
         if not self._closed:
             self.observer.finish("app_closed")
             self._closed = True
+            self._retry.stop()
             self._disconnect()
         return self.observer.retry_pending()

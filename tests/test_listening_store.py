@@ -41,6 +41,31 @@ def event(**changes):
     return result
 
 
+@pytest.mark.parametrize("lock", ["IMMEDIATE", "EXCLUSIVE"])
+def test_history_checkpoint_does_not_wait_on_background_writer(store, tmp_path, lock):
+    import time
+    from contextlib import closing
+
+    path = tmp_path / "history.sqlite3"
+    with closing(sqlite3.connect(path)) as ui, closing(sqlite3.connect(path)) as writer:
+        store.conn.backup(ui)
+        ui.execute("PRAGMA busy_timeout=5000")
+        listening = ListeningStore(ui)
+        writer.execute(f"BEGIN {lock}")
+        writer.execute("UPDATE tracks SET title='Updated' WHERE id=1")
+        started = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            listening.save_event(event())
+        assert time.monotonic() - started < 1.0
+        assert ui.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        assert not ui.in_transaction
+        writer.commit()
+        assert listening.save_event(event())
+        assert not listening.save_event(event())
+        assert ui.execute("SELECT COUNT(*) FROM listening_events").fetchone()[0] == 1
+        assert ui.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+
 def test_favorite_desired_state_is_idempotent_preserves_timestamp_and_canonical_identity(store):
     original = store._rows("SELECT * FROM tracks")
     assert store.set_favorite(1, True)

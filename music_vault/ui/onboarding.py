@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -58,7 +58,7 @@ class OnboardingResult:
     data_folder: Path
     download_folder: Path
     local_import_folder: Path | None
-    api_key: str
+    api_key: str = field(repr=False)
     authorized_use_acknowledged: bool
     audio_quality: str
     ffmpeg_location: str | None
@@ -218,6 +218,7 @@ class FirstRunWizard(QWizard):
         setup_docs_url: str | None = None,
         allow_data_folder_change: bool = True,
         create_shortcut_default: bool = True,
+        credential_changes_allowed: bool = True,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -252,6 +253,7 @@ QWizard#FirstRunWizard QLabel#qt_wizard_subtitle {{
         self._setup_docs_url = setup_docs_url
         self._ffmpeg_validator = ffmpeg_validator
         self._allow_data_folder_change = allow_data_folder_change
+        self._credential_changes_allowed = credential_changes_allowed
         self._initial_data_folder = data_folder.expanduser().resolve()
         self._initial_download_folder = download_folder.expanduser().resolve()
 
@@ -375,6 +377,8 @@ QWizard#FirstRunWizard QLabel#qt_wizard_subtitle {{
         layout.addWidget(self.api_key)
         self.youtube_note = _body(
             "Private-playlist OAuth is not included. Music Vault does not start a sync automatically."
+            if self._credential_changes_allowed
+            else "Credential changes are disabled for this launch. You can still set up your local library."
         )
         layout.addWidget(self.youtube_note)
         layout.addStretch(1)
@@ -518,19 +522,25 @@ QWizard#FirstRunWizard QLabel#qt_wizard_subtitle {{
         self.addPage(page)
 
     def _update_sync_availability(self, acknowledged: bool) -> None:
-        self.configure_youtube.setEnabled(acknowledged)
-        if not acknowledged:
+        enabled = self._credential_changes_allowed and acknowledged
+        self.configure_youtube.setEnabled(enabled)
+        if not enabled:
             self.configure_youtube.setChecked(False)
         self._update_api_key_availability(self.configure_youtube.isChecked())
 
     def _update_api_key_availability(self, configure: bool) -> None:
-        self.api_key.setEnabled(bool(configure and self.authorized_ack.isChecked()))
+        self.api_key.setEnabled(
+            self._credential_changes_allowed and configure and self.authorized_ack.isChecked()
+        )
 
     def _refresh_finish_summary(self, _page_id: int = -1) -> None:
         if not hasattr(self, "finish_summary"):
             return
         local = self.local_import_folder.text().strip() or "Not selected"
-        youtube = "Ready" if self.configure_youtube.isChecked() and self.api_key.text().strip() else "Not configured"
+        youtube = (
+            "New key supplied" if self.api_key.isEnabled() and self.api_key.text().strip()
+            else "No key change"
+        )
         ffmpeg = "Ready" if self._ffmpeg_ready else "Not configured"
         shortcut = "Will be created" if self.create_shortcut.isChecked() else "Not requested"
         quality = self.download_quality_profile.currentText()
@@ -591,7 +601,9 @@ QWizard#FirstRunWizard QLabel#qt_wizard_subtitle {{
         local_text = self.local_import_folder.text().strip()
         ffmpeg_text = self.ffmpeg_location.text().strip()
         configure_sync = bool(
-            self.authorized_ack.isChecked() and self.configure_youtube.isChecked()
+            self._credential_changes_allowed
+            and self.authorized_ack.isChecked()
+            and self.configure_youtube.isChecked()
         )
         return OnboardingResult(
             data_folder=selected_data,

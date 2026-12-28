@@ -154,46 +154,61 @@ def test_multi_source_default_importer_resolves_configured_ffprobe_once(
 def test_manual_folder_import_uses_window_configured_ffprobe(
     tmp_path,
     monkeypatch,
+    qapp,
 ) -> None:
+    from threading import get_ident
+    from time import monotonic
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QMainWindow
     from music_vault import app as app_module
+    from music_vault.core import importer
 
     folder = tmp_path / "manual-library"
     folder.mkdir()
+    (folder / "track.webm").write_bytes(b"synthetic")
     configured_probe = tmp_path / "manual-tools" / "ffprobe.exe"
-    captured: dict[str, object] = {}
+    captured = []
     monkeypatch.setattr(
         app_module,
         "QFileDialog",
         SimpleNamespace(getExistingDirectory=lambda *_args: str(folder)),
     )
-    monkeypatch.setattr(
-        app_module,
-        "QMessageBox",
-        SimpleNamespace(information=lambda *_args: None),
-    )
+    def check(path, *, ffprobe_path):
+        captured.append((path, ffprobe_path, get_ident()))
+        return True
 
-    def fake_import_folder(db, selected_folder, *, ffprobe_path=None):
-        captured.update(
-            db=db,
-            folder=selected_folder,
-            ffprobe_path=ffprobe_path,
-        )
-        return 0
+    _patch_import_metadata(monkeypatch)
+    monkeypatch.setattr(importer, "is_verified_audio_only_webm", check)
 
-    monkeypatch.setattr(app_module, "import_folder", fake_import_folder)
-    refreshed: list[bool] = []
-    harness = SimpleNamespace(
-        db=object(),
-        import_ffprobe_path=lambda: configured_probe,
-        refresh_current_view=lambda: refreshed.append(True),
-    )
+    class Host(QMainWindow):
+        config = {}
+        _last_ffmpeg_discovery = SimpleNamespace(ready=True, ffprobe_path=configured_probe)
+        metadata_intelligence_tasks = SimpleNamespace(pending_count=0)
+        sync_worker = sync_center_controller = _metadata_remediation_dialog = None
+        library_scan_active = app_module.MusicVaultWindow.library_scan_active
+        _start_library_scan = app_module.MusicVaultWindow._start_library_scan
 
-    app_module.MusicVaultWindow.import_music_folder(harness)
+        def _library_scan_finished(self, result):
+            self.result = result
+            self._library_scan = None
 
-    assert captured["db"] is harness.db
-    assert captured["folder"] == str(folder)
-    assert captured["ffprobe_path"] == configured_probe
-    assert refreshed == [True]
+    host = Host()
+    host.db = MusicVaultDB(tmp_path / "local.sqlite3")
+    try:
+        app_module.MusicVaultWindow.import_music_folder(host)
+        assert host.library_scan_active()
+        deadline = monotonic() + 10
+        while host.library_scan_active() and monotonic() < deadline:
+            QTest.qWait(10)
+        assert not host.library_scan_active()
+        assert not host.result.failed and host.result.changed == 1
+        assert len(captured) == 1
+        assert captured[0][:2] == (folder / "track.webm", configured_probe)
+        assert captured[0][2] != get_ident()
+        assert len(host.db.list_tracks()) == 1
+    finally:
+        host.db.close()
+        host.deleteLater()
 
 
 def test_window_import_probe_uses_central_readiness_and_fails_closed(tmp_path) -> None:

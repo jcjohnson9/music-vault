@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
+import stat
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from mutagen import File as MutagenFile
+from mutagen import File as MutagenFile, MutagenError
 from mutagen.id3 import ID3, ID3NoHeaderError
 from mutagen.flac import Picture
 from PySide6.QtGui import QImage
@@ -276,6 +279,21 @@ def _is_verified_audio_only_webm(
     )
 
 
+_IMPORT_STATE = """
+    SELECT t.id, t.path, t.source_kind, t.source_video_id, t.source_upload_date,
+           t.cover_path, t.metadata_updated_at, f.is_locked, f.is_manual, f.provenance
+    FROM tracks t LEFT JOIN track_metadata_fields f
+      ON f.track_id=t.id AND f.field_name='artwork'
+"""
+
+
+def _protected_art(row) -> bool:
+    return row is not None and bool(
+        row["is_manual"] or row["is_locked"] or row["provenance"] == "manual"
+        or str(row["provenance"]).endswith("_confirmed")
+    )
+
+
 def import_file(
     db,
     path: str | Path,
@@ -297,18 +315,18 @@ def import_file(
         return False
 
     resolved_path = str(path.resolve())
-    existing = db.conn.execute(
-        "SELECT source_kind, source_video_id, source_upload_date, cover_path "
-        "FROM tracks WHERE path=?",
-        (resolved_path,),
-    ).fetchone()
-    existing_cover = _existing_cover_path(
-        existing["cover_path"] if existing is not None else None
-    )
+    lookup = _IMPORT_STATE + " WHERE t.path=?"
+    existing = db.conn.execute(lookup, (resolved_path,)).fetchone()
     metadata = read_audio_metadata(path)
-    cover_path = existing_cover or extract_embedded_cover(path)
-    if cover_path is None and source is not None:
-        cover_path = _save_private_cover_reference(source.private_cover_path)
+    # The displayed image is not an embedded observation. In particular, a
+    # manual or catalogue choice must never become its own Reset fallback.
+    cover_path = None
+    if not _protected_art(existing) and not (
+        existing is not None and _existing_cover_path(existing["cover_path"])
+    ):
+        cover_path = extract_embedded_cover(path)
+        if cover_path is None and source is not None:
+            cover_path = _save_private_cover_reference(source.private_cover_path)
     source_upload_date = None
     raw_release_date = metadata.get("release_date", metadata.get("year"))
 
@@ -363,6 +381,12 @@ def import_file(
         )
     change_group_id = str(uuid.uuid4())
     with db.conn:
+        if not db.conn.in_transaction:
+            db.conn.execute("BEGIN IMMEDIATE")
+        # A relink, removal, provider change or manual edit made while reading
+        # tags supersedes this observation. Do not recreate an old path.
+        if db.conn.execute(lookup, (resolved_path,)).fetchone() != existing:
+            return False
         track_id = db.upsert_track(
             resolved_path,
             duration_seconds=metadata["duration_seconds"],
@@ -409,56 +433,137 @@ def import_file(
     return True
 
 
+@dataclass
+class ScanProgress:
+    """Worker-local counts. Only completed per-file transactions count."""
+
+    cancelled: Callable[[], bool] = lambda: False
+    report: Callable[[int, int, int], None] | None = None
+    checked: int = 0
+    changed: int = 0
+    skipped: int = 0
+
+    def record(self, changed: bool = False, *, skipped: bool = False) -> None:
+        self.checked += 1
+        self.changed += int(changed)
+        self.skipped += int(skipped)
+        if self.report:
+            self.report(self.checked, self.changed, self.skipped)
+
+
+def _redirected(path: Path) -> bool:
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def import_folder(
     db,
     folder: str | Path,
     *,
     ffprobe_path: str | Path | None = None,
+    resolve_probe: Callable[[], Path | None] | None = None,
+    progress: ScanProgress | None = None,
 ) -> int:
     folder = Path(folder)
-
-    if not folder.exists():
+    scan = progress or ScanProgress()
+    if not folder.exists() and progress is None:
         return 0
+    if (not folder.is_dir() or _redirected(folder)
+            or any(part.casefold().startswith(".mv-stage-") for part in folder.parts)):
+        raise OSError("Choose an available music folder.")
 
-    count = 0
+    # Prune staging folders before descent, including an interrupted sync.
+    # Avoid opening linked files or following Windows junctions into other trees.
+    probe_checked = ffprobe_path is not None
+    for directory, children, names in os.walk(folder, onerror=lambda _: scan.record(skipped=True)):
+        if scan.cancelled():
+            break
+        root = Path(directory)
+        safe_children = []
+        for child in children:
+            if scan.cancelled():
+                return scan.changed
+            try:
+                if not child.casefold().startswith(".mv-stage-") and not _redirected(root / child):
+                    safe_children.append(child)
+            except OSError:
+                scan.record(skipped=True)
+        children[:] = safe_children
+        for name in names:
+            if scan.cancelled():
+                return scan.changed
+            path = root / name
+            ext = path.suffix.lower()
+            if ext not in AUDIO_EXTENSIONS:
+                continue
+            try:
+                if _redirected(path) or not path.is_file():
+                    scan.record(skipped=True)
+                    continue
+                if ext == ".webm" and resolve_probe is not None:
+                    if not probe_checked:
+                        ffprobe_path = resolve_probe()
+                        probe_checked = True
+                    if ffprobe_path is None:
+                        # A failed configured probe must not fall through to
+                        # another installation or repeat discovery per file.
+                        scan.record(skipped=True)
+                        continue
+                success = import_file(db, path, ffprobe_path=ffprobe_path)
+            except (OSError, MutagenError, ValueError):
+                if progress is None:
+                    raise
+                scan.record(skipped=True)
+            else:
+                scan.record(success, skipped=not success)
+    return scan.changed
 
-    for path in folder.rglob("*"):
-        # Never import an in-flight or interrupted acquisition transaction.
-        if any(part.casefold().startswith(".mv-stage-") for part in path.parent.parts):
-            continue
-        if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS:
-            if import_file(db, path, ffprobe_path=ffprobe_path):
-                count += 1
 
-    return count
+def _refresh_one_cover(db, row) -> bool:
+    if _protected_art(row):
+        return False
+    path = Path(row["path"])
+    if not path.is_file() or _redirected(path):
+        return False
+    cover = extract_embedded_cover(path)
+    if not cover or cover == row["cover_path"] or not _existing_cover_path(cover):
+        return False
+
+    # Extraction and image decoding run outside the writer. Never publish a
+    # stale result over an intervening edit, relink or change of track owner.
+    with db.conn:
+        if not db.conn.in_transaction:
+            db.conn.execute("BEGIN IMMEDIATE")
+        fresh = db.conn.execute(_IMPORT_STATE + " WHERE t.id=?", (row["id"],)).fetchone()
+        if fresh != row:
+            return False
+        youtube = str(row["source_kind"] or "").casefold() == "youtube"
+        result = MetadataService(db).record_source_observations(
+            int(row["id"]),
+            provider="youtube" if youtube else "embedded",
+            provider_reference=row["source_video_id"] if youtube else None,
+            values={"artwork": cover},
+            apply_effective=True,
+            reason="embedded_artwork_refresh",
+            commit=False,
+        )
+        return "artwork" in result.changed_fields
 
 
-def refresh_covers_for_library(db) -> int:
-    rows = db.conn.execute("""
-        SELECT id, path, cover_path
-        FROM tracks
-        ORDER BY id
-    """).fetchall()
-
-    updated = 0
-
+def refresh_covers_for_library(db, *, progress: ScanProgress | None = None) -> int:
+    scan = progress or ScanProgress()
+    # Finish the SELECT before opening any media so readers do not block
+    # concurrent commits for the duration of a library sweep.
+    rows = db.conn.execute(_IMPORT_STATE + " ORDER BY t.id").fetchall()
     for row in rows:
-        path = Path(row["path"])
-
-        if not path.exists():
-            continue
-
-        cover_path = extract_embedded_cover(path)
-
-        if cover_path and cover_path != row["cover_path"]:
-            result = MetadataService(db).record_source_observations(
-                int(row["id"]),
-                provider="embedded",
-                values={"artwork": cover_path},
-                apply_effective=True,
-                reason="embedded_artwork_refresh",
-            )
-            if "artwork" in result.changed_fields:
-                updated += 1
-
-    return updated
+        if scan.cancelled():
+            break
+        try:
+            scan.record(_refresh_one_cover(db, row))
+        except (OSError, MutagenError, ValueError):
+            if progress is None:
+                raise
+            scan.record(skipped=True)
+    return scan.changed

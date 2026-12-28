@@ -63,7 +63,6 @@ class BrowserSummaryLoader(QObject):
         self._completion_timer = QTimer(self)
         self._completion_timer.setInterval(15)
         self._completion_timer.timeout.connect(self._drain_completions)
-        self._completion_timer.start()
         self._closed = False
 
     def request(
@@ -87,6 +86,8 @@ class BrowserSummaryLoader(QObject):
         key = (normalized_kind, token)
         self._jobs[key] = job
         self._pool.start(job)
+        if not self._completion_timer.isActive():
+            self._completion_timer.start()
         return token
 
     def current_token(self, kind: str) -> int:
@@ -109,6 +110,8 @@ class BrowserSummaryLoader(QObject):
             try:
                 succeeded, kind, token, revision, payload = self._completions.get_nowait()
             except Empty:
+                if not self._jobs:
+                    self._completion_timer.stop()
                 return
             self._jobs.pop((kind, token), None)
             if not self.is_current(kind, token):

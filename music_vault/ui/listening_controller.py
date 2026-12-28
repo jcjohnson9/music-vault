@@ -13,7 +13,6 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QInputDialog
 
 from music_vault.core.library_browser import (
-    query_album_summaries, query_artist_summaries,
     query_album_tracks, query_artist_track_sections, normalize_identity,
 )
 from music_vault.core.navigation import NavigationHistory, Route, ViewState
@@ -23,14 +22,7 @@ from music_vault.core.quick_search import LocalSearchIndex, SearchEntity
 from music_vault.ui.queue_panel import QueuePanel, QueueTrackLabel
 from music_vault.ui.quick_search import QuickSearchDialog
 from music_vault.ui.media_grid import MediaRole
-
-
-DESTINATIONS = {
-    "library": "Library", "albums": "Albums", "artists": "Artists",
-    "recent": "Recently Added", "downloaded": "Downloaded",
-    "liked": "Liked Tracks", "recently_played": "Recently Played", "rediscover": "Rediscover",
-    "sync": "Sync Center", "settings": "Settings",
-}
+from music_vault.ui.search_session import SearchCache, SearchSession
 
 
 class ListeningController(QObject):
@@ -40,10 +32,8 @@ class ListeningController(QObject):
         self.history = NavigationHistory()
         self.restoring = False
         self.panel = None
-        self._index = None
-        self._index_stamp = None
-        self._albums = ()
-        self._artists = ()
+        self._search_cache = SearchCache(host.db)
+        self._search_dialog = None
         self._shortcuts = []
         self.content_route = Route()
         self._browser_restore = None
@@ -290,40 +280,32 @@ class ListeningController(QObject):
         if isinstance(route, Route):
             self.navigate(route)
 
-    def search_index(self):
-        conn = self.host.db.conn
-        # Listening checkpoints are not library/identity changes. Retain the
-        # conservative invalidation for other writes and external connections.
-        store = getattr(self.host.db, "listening", None)
-        stamp = (conn.total_changes - getattr(store, "write_count", 0), conn.execute("PRAGMA data_version").fetchone()[0])
-        if self._index is not None and stamp == self._index_stamp:
-            return self._index
-        entities = [SearchEntity(
-            "track", str(row["id"]), row["title"] or Path(row["path"]).stem,
-            " · ".join(filter(None, (row["artist"], row["album"]))),
-            track_id=int(row["id"]),
-        ) for row in self.host.db.list_tracks()]
-        self._albums = query_album_summaries(conn)
-        self._artists = query_artist_summaries(conn)
-        entities.extend(SearchEntity("album", item.browser_key, item.album_title, item.album_artist, payload=Route("album_tracks", entity_key=item.key, label=item.album_title)) for item in self._albums)
-        entities.extend(SearchEntity("artist", item.browser_key, item.display_name, f"{item.track_count} tracks", payload=Route("artist_tracks", entity_key=item.key, label=item.display_name)) for item in self._artists)
-        entities.extend(SearchEntity("playlist", str(row["id"]), row["name"], "Playlist", payload=Route("custom", int(row["id"]), label=row["name"])) for row in self.host.db.list_playlists())
-        entities.extend(SearchEntity("action", kind, label, "Open view", payload=Route(kind, label=label)) for kind, label in DESTINATIONS.items())
-        entities.extend(SearchEntity("action", key, label, "Playback action") for key, label in (("play_pause", "Play / pause"), ("next", "Next track"), ("previous", "Previous track"), ("queue", "Open queue"), ("party", "Toggle Party Mode"), ("history", "Listening history")))
-        self._index = LocalSearchIndex(entities)
-        self._index_stamp = stamp
-        return self._index
+    def search_index(self) -> LocalSearchIndex:
+        return self._search_cache.get_index()
+
+    def close_search(self):
+        if self._search_dialog is not None:
+            self._search_dialog.reject()
 
     def open_search(self, _checked=False, *, query=""):
-        dialog = QuickSearchDialog(self.search_index(), self.host)
+        if self._search_dialog is not None:
+            self._search_dialog.query_edit.setFocus()
+            return
+        dialog = QuickSearchDialog(None, self.host)
+        self._search_dialog = dialog
+        session = SearchSession(dialog, self._search_cache)
         dialog.action_requested.connect(self.search_action)
         collections = getattr(self.host, "listening_library", None)
         if collections is not None:
             dialog.favorite_lookup = collections.store.is_favorite
         if query:
             dialog.query_edit.setText(query)
-        dialog.exec()
-        dialog.deleteLater()
+        try:
+            dialog.exec()
+        finally:
+            self._search_dialog = None
+            session.close()
+            dialog.deleteLater()
 
     def dispatch(self, action: str):
         host = self.host
@@ -344,8 +326,9 @@ class ListeningController(QObject):
         if not isinstance(entity, SearchEntity):
             return
         host = self.host
-        if self._index is not None:
-            self._index.mark_used(entity.kind, entity.key)
+        catalog = self._search_cache.catalog
+        if catalog is not None:
+            catalog.index.mark_used(entity.kind, entity.key)
         if action == "play_track" and entity.track_id is not None:
             self.play_explicit_context(entity.track_id, ordered_ids, "Search results")
         elif action == "queue_track" and entity.track_id is not None:
@@ -387,18 +370,20 @@ class ListeningController(QObject):
         row = self.host.db.get_track(track_id)
         if row is None:
             return
-        self.search_index()
+        catalog = self._search_cache.catalog
+        if catalog is None:
+            return
         conn = self.host.db.conn
         if artist:
             ids = {int(item[0]) for item in conn.execute("SELECT artist_id FROM track_artist_credits WHERE track_id=? AND role='primary'", (track_id,))}
-            choices = [item for item in self._artists if ids.intersection(item.key.cluster_artist_ids or (item.key.artist_id,))]
+            choices = [item for item in catalog.artists if ids.intersection(item.key.cluster_artist_ids or (item.key.artist_id,))]
             if not ids:
-                choices = [item for item in self._artists if item.key.normalized_name == normalize_identity(row["artist"])]
+                choices = [item for item in catalog.artists if item.key.normalized_name == normalize_identity(row["artist"])]
         else:
             ids = {int(item[0]) for item in conn.execute("SELECT canonical_album_id FROM track_album_memberships WHERE track_id=?", (track_id,))}
-            choices = [item for item in self._albums if item.key.canonical_album_id in ids]
+            choices = [item for item in catalog.albums if item.key.canonical_album_id in ids]
             if not ids:
-                choices = [item for item in self._albums if item.key.title_key == normalize_identity(row["album"]) and item.key.artist_key == normalize_identity(row["album_artist"] or row["artist"])]
+                choices = [item for item in catalog.albums if item.key.title_key == normalize_identity(row["album"]) and item.key.artist_key == normalize_identity(row["album_artist"] or row["artist"])]
         if not choices:
             self.navigate(Route("artists" if artist else "albums", label="Artists" if artist else "Albums"))
             return

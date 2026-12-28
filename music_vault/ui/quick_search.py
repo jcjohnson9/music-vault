@@ -45,12 +45,13 @@ class QuickSearchDialog(QDialog):
     """
 
     action_requested = Signal(str, object, object)
+    search_requested = Signal(int, str)
     DEBOUNCE_MS = 100
     RESULT_LIMIT = 40
 
     def __init__(
         self,
-        index: LocalSearchIndex,
+        index: LocalSearchIndex | None,
         parent: QWidget | None = None,
         *,
         context_keys: Iterable[str] = (),
@@ -65,6 +66,9 @@ class QuickSearchDialog(QDialog):
         self.resize(660, 560)
         self.setMinimumSize(440, 360)
         self._index = index
+        self._generation = 0
+        self._ready = False
+        self.validate_selection = None
         self._context_keys = tuple(context_keys)
         self._results: tuple[SearchEntity, ...] = ()
         self.favorite_lookup = None
@@ -156,7 +160,10 @@ class QuickSearchDialog(QDialog):
             QListWidget::item:selected {{ background: {COLORS['selection']}; }}
             QLineEdit {{ padding: 12px; }}
         """)
-        self.refresh_results()
+        if index is None:
+            self.set_pending("Preparing local search…")
+        else:
+            self.refresh_results()
 
     @staticmethod
     def _label(text: str, name: str) -> QLabel:
@@ -169,6 +176,10 @@ class QuickSearchDialog(QDialog):
     def results(self) -> tuple[SearchEntity, ...]:
         return self._results
 
+    @property
+    def generation(self) -> int:
+        return self._generation
+
     def set_index(self, index: LocalSearchIndex, *, context_keys: Iterable[str] = ()) -> None:
         """Replace an upstream-built snapshot; never load or rebuild it here."""
 
@@ -177,20 +188,46 @@ class QuickSearchDialog(QDialog):
         self.refresh_results()
 
     def _schedule_search(self, _text: str) -> None:
+        self._generation += 1
         self._debounce.start()
+        self.set_pending("Searching…")
+
+    def set_pending(self, message: str) -> None:
         # Stale visible rows must not act on the previous query during debounce.
+        self._ready = False
+        self._results = ()
+        self.more_button.menu().hide()
         self.results_list.setEnabled(False)
         self.primary_button.setEnabled(False)
         self.queue_button.setEnabled(False)
         self.more_button.setEnabled(False)
+        # Keep the controls in place while the user types over earlier results.
+        if self.results_list.count():
+            self.hint_label.setText(message)
+        else:
+            self.empty_label.setText(message)
+            self.empty_label.show()
 
     def refresh_results(self) -> None:
         self._debounce.stop()
-        selected = self.selected_entity()
-        identity = selected.identity if selected else None
-        self._results = self._index.search(
+        self._generation += 1
+        if self._index is None:
+            self.set_pending("Searching…")
+            self.search_requested.emit(self._generation, self.query_edit.text())
+            return
+        self.apply_results(self._generation, self._index.search(
             self.query_edit.text(), limit=self.RESULT_LIMIT, context_keys=self._context_keys,
-        )
+        ))
+
+    def apply_results(self, generation: int, results: tuple[SearchEntity, ...]) -> None:
+        if generation != self._generation:
+            return
+        self.more_button.menu().hide()
+        previous_item = self.results_list.currentItem()
+        previous = previous_item.data(Qt.ItemDataRole.UserRole) if previous_item else None
+        identity = previous.identity if isinstance(previous, SearchEntity) else None
+        self._results = results
+        self._ready = True
         first_row = -1
         selected_row = -1
         with QSignalBlocker(self.results_list):
@@ -225,11 +262,15 @@ class QuickSearchDialog(QDialog):
         self._update_controls()
 
     def selected_entity(self) -> SearchEntity | None:
+        if not self._ready:
+            return None
         item = self.results_list.currentItem()
         entity = item.data(Qt.ItemDataRole.UserRole) if item else None
         return entity if isinstance(entity, SearchEntity) else None
 
     def _update_controls(self, *_args) -> None:
+        if not self._ready:
+            return
         entity = self.selected_entity()
         is_track = entity is not None and entity.kind == "track"
         available_track = is_track and entity.track_id is not None
@@ -250,6 +291,8 @@ class QuickSearchDialog(QDialog):
     def _activate_primary(self) -> None:
         if self._debounce.isActive():
             self.refresh_results()
+            if self._index is None:
+                return  # An asynchronous refresh must never act on a new selection.
         entity = self.selected_entity()
         if entity is None:
             return
@@ -259,6 +302,8 @@ class QuickSearchDialog(QDialog):
     def _update_favorite_action(self):
         entity = self.selected_entity()
         available = entity is not None and entity.track_id is not None and callable(self.favorite_lookup)
+        if available and self.validate_selection is not None:
+            available = self.validate_selection()
         self.favorite_action.setEnabled(available)
         if available:
             try:
@@ -270,8 +315,12 @@ class QuickSearchDialog(QDialog):
     def _dispatch(self, action: str) -> None:
         if self._debounce.isActive():
             self.refresh_results()
+            if self._index is None:
+                return
         entity = self.selected_entity()
         if entity is None:
+            return
+        if self.validate_selection is not None and not self.validate_selection():
             return
         track_actions = {"play_track", "queue_track", "go_artist", "go_album", "add_to_playlist", "toggle_favorite"}
         if action in track_actions and (entity.kind != "track" or entity.track_id is None):
@@ -286,6 +335,8 @@ class QuickSearchDialog(QDialog):
     def _move_selection(self, direction: int) -> None:
         if self._debounce.isActive():
             self.refresh_results()
+        if not self._ready:
+            return
         row = self.results_list.currentRow()
         target = row + direction
         while 0 <= target < self.results_list.count():
@@ -315,7 +366,11 @@ class QuickSearchDialog(QDialog):
         super().showEvent(event)
         self.query_edit.setFocus(Qt.FocusReason.OtherFocusReason)
         self.query_edit.selectAll()
+        if self._index is None and not event.spontaneous():
+            self.refresh_results()
 
     def done(self, result: int) -> None:
         self._debounce.stop()
+        self._generation += 1
+        self._ready = False
         super().done(result)
