@@ -101,6 +101,7 @@ def test_results_group_in_product_order_preserving_rank_within_each_group():
         SearchEntity("artist", "artist:1", "Artist"),
         track(2, "Second"),
         SearchEntity("playlist", "playlist:1", "Mix"),
+        SearchEntity("discovery", "genre:jazz", "Jazz"),
         SearchEntity("album", "album:1", "Album"),
         track(1, "First"),
     ]

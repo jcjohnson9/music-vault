@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Optional
 
 from .paths import database_path
-from .listening_schema import create_listening_schema
+from .discovery_schema import DISCOVERY_TABLES, create_discovery_schema, required_discovery_indexes
+from .listening_schema import create_listening_schema, required_listening_indexes
 from .listening_store import ListeningStore
 from .media_quality_schema import (
     create_media_quality_schema,
@@ -46,13 +47,17 @@ from music_vault.metadata.canonical_albums import (
 )
 
 
-CURRENT_SCHEMA_VERSION = 10
+CURRENT_SCHEMA_VERSION = 11
 _LEGACY_FAILURE_IMPORT_KEY = "legacy_failure_file_imported_v2"
 _VALID_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class UpgradeDeclined(Exception):
+    """The desktop user chose to leave an older library untouched."""
 
 
 class MusicVaultDB:
@@ -69,6 +74,7 @@ class MusicVaultDB:
         youtube_download_root: str | Path | None = None,
         legacy_failure_file: str | Path | None = None,
         _existing_only: bool = False,
+        confirm_upgrade=None,
     ) -> None:
         self.db_path = Path(db_path) if db_path is not None else database_path()
         self.backup_dir = (
@@ -102,10 +108,18 @@ class MusicVaultDB:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA busy_timeout=5000")
         if not _existing_only:
-            self.migrate()
+            try:
+                if (confirm_upgrade is not None
+                        and self.conn.execute("PRAGMA user_version").fetchone()[0] == 10
+                        and not confirm_upgrade()):
+                    raise UpgradeDeclined
+                self.migrate()
+            except BaseException:
+                self.conn.close()
+                raise
         self.listening = ListeningStore(self.conn)
 
-        if legacy_failure_file is not None:
+        if legacy_failure_file is not None and self.migrated_from_version != 10:
             self.import_legacy_failures(legacy_failure_file)
 
     def close(self) -> None:
@@ -439,35 +453,61 @@ class MusicVaultDB:
 
     def _migrate_additive_only(self, version: int) -> None:
         baseline = self._table_fingerprints(self.conn)
+
+        def objects(conn):
+            return set(tuple(row) for row in conn.execute(
+                "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE type <> 'table'"
+            ))
+
+        original_objects = objects(self.conn)
         columns = {
             table: tuple(tuple(row) for row in self.conn.execute(
                 f"PRAGMA table_info({self._quoted_identifier(table)})"
             )) for table in baseline
         }
         counts = self._aggregate_counts(self.conn)
-        if self._has_user_data():
+        if version == 10 or self._has_user_data():
             backup = self._create_pre_migration_backup(CURRENT_SCHEMA_VERSION)
             connection = sqlite3.connect(backup.resolve().as_uri() + "?mode=ro", uri=True)
             try:
-                if self._table_fingerprints(connection) != baseline:
+                if (connection.execute("PRAGMA user_version").fetchone()[0] != version
+                        or objects(connection) != original_objects
+                        or self._table_fingerprints(connection) != baseline):
                     raise RuntimeError("The additive migration backup failed full-row preservation verification.")
             finally:
                 connection.close()
         self.conn.execute("BEGIN IMMEDIATE")
         with self.conn:
-            if self._table_fingerprints(self.conn) != baseline:
+            if (self.conn.execute("PRAGMA user_version").fetchone()[0] != version
+                    or objects(self.conn) != original_objects
+                    or self._table_fingerprints(self.conn) != baseline):
                 raise RuntimeError("The database changed while preparing its additive migration.")
-            create_listening_schema(self.conn)
-            create_resolution_schema(self.conn)
-            if self._table_fingerprints(self.conn, baseline, preserved_columns=columns) != baseline:
+            if version < 10:
+                create_listening_schema(self.conn)
+                create_resolution_schema(self.conn)
+            create_discovery_schema(self.conn)
+            # v10 needs no edits to any old table, including credit columns.
+            if self._table_fingerprints(
+                self.conn, baseline, preserved_columns=columns if version < 10 else None,
+            ) != baseline:
                 raise RuntimeError("The additive migration changed existing table values or structure.")
             self._verify_existing_table_counts_preserved(counts)
+            if not original_objects <= objects(self.conn):
+                raise RuntimeError("The additive migration altered an existing index, trigger or view.")
+            if version == 10:
+                expected = (set(baseline) - {"sqlite_sequence"}) | set(DISCOVERY_TABLES)
+                if self._table_names() != expected or any(
+                    kind != "index" or table not in DISCOVERY_TABLES
+                    for kind, _, table, _ in objects(self.conn) - original_objects
+                ):
+                    raise RuntimeError("Unexpected objects in the discovery migration.")
             for table in self._table_names() - set(baseline):
                 if self.conn.execute(f"SELECT 1 FROM {self._quoted_identifier(table)} LIMIT 1").fetchone():
                     raise RuntimeError("The additive migration unexpectedly populated a new table.")
             indexes = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-            if not set(required_resolution_indexes()) <= indexes:
-                raise RuntimeError("The additive migration is missing a required evidence index.")
+            required = required_resolution_indexes() + required_listening_indexes() + required_discovery_indexes()
+            if not set(required) <= indexes:
+                raise RuntimeError("The additive migration is missing a required evidence index or browse index.")
             self._verify_database_integrity()
             self.conn.execute(f"PRAGMA user_version={CURRENT_SCHEMA_VERSION}")
         self.migration_performed = True
@@ -501,14 +541,15 @@ class MusicVaultDB:
                 create_media_quality_schema(self.conn)
                 seed_existing_track_media_quality(self.conn)
                 create_listening_schema(self.conn)
+                create_discovery_schema(self.conn)
                 self.conn.execute(f"PRAGMA user_version={CURRENT_SCHEMA_VERSION}")
                 self._verify_database_integrity()
             self.initialized_new_database = True
             return
 
-        # Established libraries receive empty evidence/listening structures and
-        # one nullable credit column only, never metadata or artist repair.
-        if version in {8, 9}:
+        # 10 gets empty discovery tables only. 8/9 also get the missing
+        # listening/evidence schema and nullable credit, never metadata repair.
+        if version in {8, 9, 10}:
             self._migrate_additive_only(version)
             return
 
@@ -564,6 +605,7 @@ class MusicVaultDB:
                 create_media_quality_schema(self.conn)
                 seed_existing_track_media_quality(self.conn)
                 create_listening_schema(self.conn)
+                create_discovery_schema(self.conn)
                 self.conn.execute(f"PRAGMA user_version={CURRENT_SCHEMA_VERSION}")
                 self._verify_existing_table_counts_preserved(
                     baseline_counts,
@@ -584,6 +626,7 @@ class MusicVaultDB:
             self.conn.execute("BEGIN IMMEDIATE")
             with self.conn:
                 create_listening_schema(self.conn)
+                create_discovery_schema(self.conn)
                 create_resolution_schema(self.conn)
                 self._verify_database_integrity()
 

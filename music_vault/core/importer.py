@@ -21,6 +21,7 @@ from .audio_inspection import is_verified_audio_only_webm
 from .ffmpeg import discover_ffmpeg
 from .paths import covers_dir
 from .safety import normalize_source_upload_date
+from .discovery_terms import labels
 from music_vault.metadata.service import MetadataService
 from music_vault.metadata.intelligence_schema import MetadataIntelligenceJobStore
 from music_vault.metadata.artist_credits import seed_existing_artist_credits
@@ -118,6 +119,8 @@ def read_audio_metadata(path: str | Path) -> dict:
         "year": release_date,
         "duration_seconds": duration,
         "title_provenance": "embedded" if embedded_title else "filename",
+        "genres": labels(tags.get("genre")),
+        "styles": labels(tags.get("style")),
     }
 
 
@@ -408,6 +411,10 @@ def import_file(
                 commit=False,
             )
         seed_existing_artist_credits(db.conn, (track_id,))
+        if not is_youtube and ("genres" in metadata or "styles" in metadata):
+            from .discovery_store import DiscoveryStore
+
+            DiscoveryStore(db.conn).observe(track_id, metadata.get("genres"), metadata.get("styles"))
 
     if is_new_track:
         # Provider work is deliberately outside the ordinary import

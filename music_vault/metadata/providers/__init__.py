@@ -93,6 +93,9 @@ class ProviderReleaseCandidate:
     reasons: tuple[str, ...] = ()
     field_scores: dict[str, float] = field(default_factory=dict)
     album_artist_credits: tuple[ProviderArtistCredit, ...] = ()
+    # Separate discovery facts, never scalar metadata or schema-1 evidence.
+    genres: tuple[str, ...] = ()
+    styles: tuple[str, ...] = ()
 
     @property
     def score(self) -> float:

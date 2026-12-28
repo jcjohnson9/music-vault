@@ -1426,7 +1426,9 @@ class MetadataService:
             "values": selected, "recording_id": recording, "release_id": release,
             "release_group_id": family, "confidence": confidence,
         })
-        with materialize_proposal(self.conn, intent) as transaction:
+        with materialize_proposal(
+            self.conn, intent, confirmed_recording=candidate if recording else None,
+        ) as transaction:
             if transaction.already_applied:
                 return MetadataChangeResult(track_id, None, frozenset(), before, before)
             if credits:

@@ -73,7 +73,9 @@ QFrame#RoomHeading QLabel#RoomTitle[compact="true"] {{font-size:26px;}}
 QFrame#RoomHeading QLabel#RoomCount {{font-size:15px;font-weight:500;color:{QUIET};}}
 QFrame#RoomHeading QLabel#RoomKind {{font-size:11px;font-weight:600;letter-spacing:1.3px;color:{SECONDARY};}}
 QFrame#RoomHeading QLabel#RoomInfo {{font-size:13px;color:{SECONDARY};}}
-QFrame#RoomHeading QComboBox {{min-height:26px; padding: 3px 22px 3px 10px; border-radius:8px;}}
+QFrame#RoomHeading QComboBox {{min-height:26px; padding: 3px 22px 3px 10px; border-radius:8px;
+    color:{INK};background:#2c2a2b;border:1px solid #4a4749;}}
+QFrame#RoomHeading QComboBox:focus {{border-color:{JADE};}}
 QFrame#RoomHeading QLabel#ManagedSourceBadge {{padding:3px 6px;}}
 QTableView#LibraryTable {{
     background:transparent; border:1px solid transparent; border-radius:6px;

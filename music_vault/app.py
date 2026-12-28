@@ -80,7 +80,7 @@ from music_vault.core.acceptance_network import (
 # The installer is inert during every ordinary Music Vault launch.
 _BOOTSTRAP_ACCEPTANCE_NETWORK_GUARD = install_acceptance_network_guard()
 
-from music_vault.core.db import MusicVaultDB
+from music_vault.core.db import MusicVaultDB, UpgradeDeclined
 from music_vault.core.source_download_folders import SourceDownloadFolders
 from music_vault.core.desktop_shortcut import create_or_update_desktop_shortcut
 from music_vault.core.ffmpeg import FFmpegDiscoveryResult, discover_ffmpeg
@@ -410,6 +410,24 @@ class _GlobalPlayPauseEventFilter(QObject):
         return True
 
 
+def confirm_discovery_upgrade() -> bool:
+    dialog = QMessageBox()
+    dialog.setWindowTitle("Music Vault · Library update")
+    dialog.setText("Update your library for local discovery?")
+    dialog.setInformativeText(
+        "Music Vault will back up and verify your database before upgrading it "
+        "from version 10 to 11. This adds empty tables for filters and collections. "
+        "Music files and tags stay unchanged. Older versions will need the backup.\n\n"
+        "Choose Not now to close without upgrading."
+    )
+    update = dialog.addButton("Back up and update", QMessageBox.ButtonRole.AcceptRole)
+    cancel = dialog.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
+    dialog.setDefaultButton(cancel)
+    dialog.setEscapeButton(cancel)
+    dialog.exec()
+    return dialog.clickedButton() is update
+
+
 class MusicVaultWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -425,7 +443,9 @@ class MusicVaultWindow(QMainWindow):
                             min(720, max(578, available.height() - 50)))
         self.resize(min(1380, available.width() - 24), min(860, available.height() - 50))
 
-        self.config = self.load_config()
+        # Declining a database upgrade must not also migrate the user's
+        # preferences. Keep inference in memory until the database is ready.
+        self.config = self.load_config(defer_save=True)
         self.discogs_token_store = DiscogsTokenStore(discogs_token_path())
         self._last_ffmpeg_discovery: FFmpegDiscoveryResult | None = None
         if (
@@ -440,7 +460,7 @@ class MusicVaultWindow(QMainWindow):
             # Existing installations predate the guide. Infer completion rather
             # than interrupting or resetting a working personal library.
             self.config["onboarding_completed"] = True
-            self.save_config()
+            self._save_startup_preferences = True
         self.volume_percent = normalize_volume_percent(
             self.config.get("volume_percent"),
             DEFAULT_VOLUME_PERCENT,
@@ -450,6 +470,7 @@ class MusicVaultWindow(QMainWindow):
         self.db = MusicVaultDB(
             youtube_download_root=self.config.get("download_folder"),
             legacy_failure_file=youtube_failed_ids_path(),
+            confirm_upgrade=confirm_discovery_upgrade,
         )
         self.runtime_policy = RuntimePolicy.from_environment(
             migration_performed=self.db.migration_performed
@@ -459,7 +480,9 @@ class MusicVaultWindow(QMainWindow):
             self.db,
             membership_service=self.playlist_membership_service,
         )
-        if self._config_state in {"primary", "missing"}:
+        if self.db.migrated_from_version != 10 and self._config_state in {"primary", "missing"}:
+            if self._save_startup_preferences:
+                self.save_config()
             self._migrate_legacy_sync_source_from_config()
         self.sync_center_controller: SyncCenterController | None = None
         self._close_after_sync = False
@@ -702,7 +725,7 @@ class MusicVaultWindow(QMainWindow):
             **METADATA_INTELLIGENCE_DEFAULTS,
         }
 
-    def load_config(self) -> dict:
+    def load_config(self, *, defer_save=False) -> dict:
         config = self.default_config()
         path = self.config_file_path()
         saved, self._config_state = read_config(path)
@@ -737,7 +760,10 @@ class MusicVaultWindow(QMainWindow):
         config.update(normalize_party_mode_settings(party_source))
         config.update(normalize_lyrics_settings(config))
         config.update(normalize_metadata_intelligence_settings(config))
-        if self._config_state == "primary" and (needs_party_migration or needs_audio_migration):
+        self._save_startup_preferences = self._config_state == "primary" and (
+            needs_party_migration or needs_audio_migration
+        )
+        if self._save_startup_preferences and not defer_save:
             try:
                 write_config(path, config)
             except (OSError, ValueError, TypeError, RecursionError):
@@ -4604,6 +4630,8 @@ class MusicVaultWindow(QMainWindow):
         show_folder_action.setIcon(ui_icon("folder", 18))
         artwork_action = menu.addAction("Find album art…")
         artwork_action.setIcon(ui_icon("albums", 18))
+        discovery_action = menu.addAction("Genres, styles && decade…")
+        discovery_action.setIcon(ui_icon("rediscover", 18))
         edit_metadata_action = menu.addAction("Edit Metadata")
         edit_metadata_action.setIcon(ui_icon("metadata", 18))
 
@@ -4621,6 +4649,8 @@ class MusicVaultWindow(QMainWindow):
             self.show_track_in_folder(track_id)
         elif action == artwork_action:
             self.find_album_art(track_id)
+        elif action == discovery_action:
+            self.listening_library.discovery.edit(track_id)
         elif favorite_action is not None and action == favorite_action:
             self.listening_library.toggle_favorite(track_id)
         elif action in (artist_action, album_action):
@@ -5000,7 +5030,7 @@ class MusicVaultWindow(QMainWindow):
                 self.show_album_browser()
             else:
                 self.show_artist_browser()
-        elif self.current_view_kind in {"album_tracks", "artist_tracks"}:
+        elif self.current_view_kind in {"album_tracks", "artist_tracks", "rediscover"}:
             self.refresh_current_view()
         self.write_app_status()
 
@@ -6626,6 +6656,7 @@ class MusicVaultWindow(QMainWindow):
         self._shutdown_party_audio_thread()
         self.flush_pending_volume_save()
         self.listening.close_search()
+        self.listening_library.discovery.close()
         self.status_publisher.close()
         self.browser_summary_loader.close()
         self.thumbnail_cache.close()
@@ -6766,7 +6797,10 @@ def main() -> None:
         proceed, onboarding_result = prepare_first_run(app)
         if not proceed:
             return
-        window = MusicVaultWindow()
+        try:
+            window = MusicVaultWindow()
+        except UpgradeDeclined:
+            return
         if onboarding_result is not None:
             window.apply_onboarding_result(onboarding_result, already_persisted=True)
             onboarding_result = None

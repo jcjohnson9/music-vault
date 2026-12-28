@@ -8,6 +8,7 @@ import pytest
 
 from music_vault.core import db as database_module
 from music_vault.core.db import CURRENT_SCHEMA_VERSION, MusicVaultDB
+from music_vault.core.discovery_schema import DISCOVERY_TABLES
 from music_vault.core.listening_schema import LISTENING_TABLES
 from music_vault.core.playlist_membership import PlaylistMembershipService
 from music_vault.core.sync_sources import SyncSourceService
@@ -54,7 +55,7 @@ def established_database(tmp_path, version, *, populated=True):
             db.conn.execute("UPDATE tracks SET updated_at='unchanged-track-time'")
             db.conn.execute("UPDATE track_artist_credits SET updated_at='unchanged-credit-time'")
     with db.conn:
-        for table in RESOLUTION_TABLES:
+        for table in RESOLUTION_TABLES + DISCOVERY_TABLES:
             db.conn.execute(f"DROP TABLE {table}")
         db.conn.execute("ALTER TABLE track_artist_credits DROP COLUMN credited_as")
         if version == 8:
@@ -68,7 +69,7 @@ def established_database(tmp_path, version, *, populated=True):
 
 def forbid_seeds(monkeypatch):
     def denied(*_args, **_kwargs):
-        raise AssertionError("Additive schema-10 migration must never seed or repair metadata")
+        raise AssertionError("Additive schema-11 migration must never seed or repair metadata")
     for name in (
         "create_metadata_schema", "create_remediation_schema", "create_sync_schema",
         "create_metadata_intelligence_schema", "seed_existing_metadata",
@@ -113,12 +114,12 @@ def test_additive_upgrade_preserves_original_values_and_verified_backup(tmp_path
         guard.setattr(Path, "open", no_media_open)
         db = MusicVaultDB(path, backup_dir=tmp_path / "backups")
     try:
-        assert CURRENT_SCHEMA_VERSION == 10
-        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert CURRENT_SCHEMA_VERSION == 11
+        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
         assert db.migration_performed and db.migrated_from_version == version
-        assert db.migrated_to_version == 10
+        assert db.migrated_to_version == CURRENT_SCHEMA_VERSION
         assert_old_projection_preserved(db.conn, before)
-        expected_new = set(RESOLUTION_TABLES) | (set(LISTENING_TABLES) if version == 8 else set())
+        expected_new = set(RESOLUTION_TABLES + DISCOVERY_TABLES) | (set(LISTENING_TABLES) if version == 8 else set())
         assert set(snapshot(db.conn)) - set(before) == expected_new
         for table in expected_new:
             assert db.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
@@ -193,11 +194,11 @@ def test_backup_with_same_counts_but_wrong_values_stops_before_ddl(tmp_path, mon
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
 
 
-def test_fresh_and_legacy_database_receive_schema10(v0_database, tmp_path):
+def test_fresh_and_legacy_database_receive_schema11(v0_database, tmp_path):
     for path in (v0_database(), tmp_path / "empty.sqlite3"):
         db = MusicVaultDB(path)
         try:
-            assert db.conn.execute("PRAGMA user_version").fetchone()[0] == 10
+            assert db.conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
             assert "credited_as" in {row[1] for row in db.conn.execute("PRAGMA table_info(track_artist_credits)")}
             for table in RESOLUTION_TABLES:
                 assert db.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
@@ -229,7 +230,7 @@ def test_evidence_keys_journal_constraints_and_track_foreign_keys(tmp_path):
         db.close()
 
 
-def test_populated_current10_reopen_preserves_every_table_and_nonnull_credit(tmp_path, monkeypatch):
+def test_populated_current11_reopen_preserves_every_table_and_nonnull_credit(tmp_path, monkeypatch):
     path, _before_upgrade = established_database(tmp_path, 9)
     backups = tmp_path / "backups"
     db = MusicVaultDB(path, backup_dir=backups)
@@ -255,7 +256,7 @@ def test_populated_current10_reopen_preserves_every_table_and_nonnull_credit(tmp
         assert snapshot(reopened.conn) == before
         assert reopened.conn.total_changes == 0
         assert not reopened.migration_performed and reopened.last_migration_backup is None
-        assert reopened.conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert reopened.conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
         assert reopened.conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert reopened.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert set(backups.iterdir()) == backup_paths

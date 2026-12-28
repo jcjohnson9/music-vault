@@ -30,7 +30,7 @@ from music_vault.ui.theme import COLORS
 
 _GROUP_LABELS = {
     "track": "Tracks", "album": "Albums", "artist": "Artists",
-    "playlist": "Playlists", "action": "Actions",
+    "playlist": "Playlists", "discovery": "Rediscover", "action": "Actions",
 }
 
 
@@ -256,7 +256,7 @@ class QuickSearchDialog(QDialog):
         self.results_list.setEnabled(True)
         self.empty_label.setVisible(not self._results)
         self.empty_label.setText(
-            "No local matches. Try a title, artist, album or playlist."
+            "No local matches. Try an artist, track, genre, style or decade."
             if self.query_edit.text().strip() else "Start typing to search your local library."
         )
         self._update_controls()

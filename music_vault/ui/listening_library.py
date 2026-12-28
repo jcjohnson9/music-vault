@@ -9,11 +9,11 @@ from datetime import datetime
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
     QPushButton, QVBoxLayout,
 )
 
-from music_vault.core.navigation import Route
+from music_vault.ui.discovery import DiscoveryController
 from music_vault.ui.icons import ui_icon
 from music_vault.ui.theme import COLORS
 
@@ -187,14 +187,9 @@ class ListeningLibraryController(QObject):
         self.history_button.setAccessibleName("Open listening history")
         self.history_button.clicked.connect(self.open_history)
         layout.addWidget(self.history_button)
-        self.rediscovery_selector = QComboBox(self.host)
-        self.rediscovery_selector.setAccessibleName("Rediscovery collection")
-        self.rediscovery_selector.addItem("Favorites to revisit", "favorites_to_revisit")
-        self.rediscovery_selector.addItem("No recorded plays", "no_recorded_plays")
-        self.rediscovery_selector.currentIndexChanged.connect(self._rediscovery_changed)
-        layout.addWidget(self.rediscovery_selector)
+        self.discovery = DiscoveryController(self.host, layout)
+        self.rediscovery_selector = self.discovery.selector
         self.history_button.hide()
-        self.rediscovery_selector.hide()
 
     def like_button(self, parent):
         self.like = QPushButton(parent)
@@ -266,18 +261,15 @@ class ListeningLibraryController(QObject):
             table = self.host.library_table
             ids, current = table.selected_track_ids(), table.current_track_id()
             scroll = table.verticalScrollBar().value()
+            if self.host.current_view_kind == "rediscover":
+                self.host.listening._remember()
             self.show_route(self.host.current_view_kind)
             table.restore_selection(ids, current)
             table.verticalScrollBar().setValue(scroll)
 
-    def _rediscovery_changed(self):
-        if self.host.current_view_kind == "rediscover":
-            route = Route("rediscover", section=str(self.rediscovery_selector.currentData()), label="Rediscover")
-            self.host.listening.navigate(route)
-
     def update_controls(self, kind):
-        self.history_button.setVisible(kind in {"recently_played", "liked", "rediscover"})
-        self.rediscovery_selector.setVisible(kind == "rediscover")
+        self.history_button.setVisible(kind in {"recently_played", "liked"})
+        self.discovery.visible(kind == "rediscover")
 
     def show_route(self, kind):
         self.update_controls(kind)
@@ -294,17 +286,8 @@ class ListeningLibraryController(QObject):
                 title, subtitle = "Recently Played", "Your 200 most recently played tracks. Open History for individual listens."
                 empty = ("Your listening starts here", "Tracks appear after playback actually progresses. Recently Added is still separate.")
             else:
-                section = host.listening.content_route.section
-                index = self.rediscovery_selector.findData(section)
-                self.rediscovery_selector.blockSignals(True)
-                self.rediscovery_selector.setCurrentIndex(max(0, index))
-                self.rediscovery_selector.blockSignals(False)
-                mode = self.rediscovery_selector.currentData()
-                rows = self.store.rediscover_tracks(kind=mode, limit=50)
-                title = "Rediscover"
-                subtitle = ("50 favorites ordered by least recent recorded playback. Entirely local."
-                            if mode == "favorites_to_revisit" else "50 tracks with no playback recorded by this installation—not a claim you have never heard them.")
-                empty = ("A fresh way back into your library", "Like some tracks or choose No recorded plays. No online recommendations are used.")
+                self.discovery.show()
+                return True
         except Exception:
             host.load_library([], "Listening collection", "This collection is temporarily unavailable. Your library and playback are unaffected.")
             host.library_empty_state.title_label.setText("Collection unavailable")
