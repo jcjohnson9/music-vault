@@ -4,11 +4,12 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QEvent, QModelIndex, QObject, QRect, QSize, Qt, QThread, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QTransform
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -301,7 +303,7 @@ class SyncSourceItemDelegate(QStyledItemDelegate):
     """Paint source rows without allocating a widget hierarchy per source."""
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
-        return QSize(max(320, option.rect.width()), 88)
+        return QSize(max(254, option.rect.width()), 88)
 
     @staticmethod
     def _view(index: QModelIndex) -> SyncSourceView | None:
@@ -323,8 +325,8 @@ class SyncSourceItemDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = option.rect.adjusted(2, 3, -2, -3)
         selected = bool(option.state & option.state.State_Selected)
-        background = COLORS["selection"] if selected else COLORS["card_surface"]
-        border = COLORS["accent_pressed"] if selected else COLORS["border"]
+        background = "#233C34" if selected else "#28272A"
+        border = "#477964" if selected else "#363537"
         painter.setPen(QPen(QColor(border), 1))
         painter.setBrush(QColor(background))
         painter.drawRoundedRect(rect, 13, 13)
@@ -342,17 +344,22 @@ class SyncSourceItemDelegate(QStyledItemDelegate):
 
         left = box.right() + 13
         right = rect.right() - 14
-        painter.setFont(QFont(option.font.family(), option.font.pointSize(), QFont.Weight.DemiBold))
+        font = QFont(option.font)
+        font.setWeight(QFont.Weight.DemiBold)
+        font.setPixelSize(14)
+        painter.setFont(font)
         painter.setPen(QColor(COLORS["text_primary"] if view.enabled else COLORS["disabled_text"]))
+        status_text = view.status_label
+        if status_text == "Complete with issues":
+            status_text = "With issues"
+        status_width = min(100, max(62, QFontMetrics(option.font).horizontalAdvance(status_text) + 14))
+        status_text = QFontMetrics(option.font).elidedText(status_text, Qt.ElideRight, status_width - 10)
         title = QFontMetrics(painter.font()).elidedText(
             view.display_label,
             Qt.TextElideMode.ElideRight,
-            max(80, right - left - 122),
+            max(1, right - left - status_width - 7),
         )
         painter.drawText(QRect(left, rect.top() + 10, right - left, 21), Qt.AlignmentFlag.AlignVCenter, title)
-
-        status_text = view.status_label
-        status_width = min(128, max(62, QFontMetrics(option.font).horizontalAdvance(status_text) + 20))
         status_rect = QRect(right - status_width, rect.top() + 9, status_width, 22)
         status_color = {
             "complete": COLORS["accent_hover"],
@@ -369,20 +376,16 @@ class SyncSourceItemDelegate(QStyledItemDelegate):
         painter.setPen(QColor(status_color))
         painter.drawText(status_rect, Qt.AlignmentFlag.AlignCenter, status_text)
 
-        destination_prefix = "Managed • " if view.destination_kind == "playlist" else ""
-        destination = destination_prefix + view.destination_label
+        destination = "To " + view.destination_label
         painter.setPen(QColor(COLORS["text_secondary"] if view.enabled else COLORS["disabled_text"]))
         destination = QFontMetrics(option.font).elidedText(
-            f"{_friendly_source_kind(view.source_kind)} • {destination}",
+            destination,
             Qt.TextElideMode.ElideRight,
             right - left,
         )
         painter.drawText(QRect(left, rect.top() + 35, right - left, 19), Qt.AlignmentFlag.AlignVCenter, destination)
 
-        metrics = (
-            f"{view.downloaded_count} downloaded  •  {view.imported_count} imported  •  "
-            f"{view.unresolved_failure_count} unresolved"
-        )
+        metrics = f"{view.downloaded_count} downloaded  ·  {view.unresolved_failure_count} unresolved"
         painter.setPen(QColor(COLORS["text_muted"] if view.enabled else COLORS["disabled_text"]))
         metrics = QFontMetrics(option.font).elidedText(
             metrics,
@@ -412,7 +415,7 @@ class SyncMetricCard(QFrame):
         super().__init__(parent)
         self.setObjectName("SyncMetricCard")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(2)
         self.value_label = QLabel("0")
         self.value_label.setObjectName("SyncMetricValue")
@@ -448,40 +451,29 @@ class SyncCenterWidget(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(14)
-
-        header = QFrame()
-        header.setObjectName("TopHeader")
-        header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(22, 18, 22, 18)
-        header_layout.setSpacing(10)
+        root.setSpacing(10)
         heading = QHBoxLayout()
-        title_col = QVBoxLayout()
-        title_col.setSpacing(3)
+        heading.setContentsMargins(0, 6, 0, 0)
         title = QLabel("Sync Center")
-        title.setObjectName("PageTitle")
-        subtitle = QLabel(
-            "Manage authorized public or unlisted YouTube playlist sources. "
-            "Synchronization runs only when you start it."
-        )
-        subtitle.setObjectName("MutedLabel")
-        subtitle.setWordWrap(True)
-        title_col.addWidget(title)
-        title_col.addWidget(subtitle)
-        heading.addLayout(title_col, 1)
-
-        self.add_button = self._button("Add Source", "add", primary=True)
+        title.setObjectName("AdminTitle")
+        heading.addWidget(title, 1)
+        self.add_button = self._button("Add Source", "add")
         self.edit_button = self._button("Edit Source", "metadata")
         self.remove_button = self._button("Remove Source", "remove", danger=True)
         self.add_button.clicked.connect(self.add_source_requested)
         self.edit_button.clicked.connect(self._emit_edit)
         self.remove_button.clicked.connect(self._emit_remove)
         heading.addWidget(self.add_button)
-        heading.addWidget(self.edit_button)
-        heading.addWidget(self.remove_button)
-        header_layout.addLayout(heading)
-
-        root.addWidget(header)
+        root.addLayout(heading)
+        self.sync_health = QLabel("Local playback works without sync. Checking sync tools…")
+        self.sync_health.setObjectName("MutedLabel")
+        self.sync_health.setWordWrap(True)
+        root.addWidget(self.sync_health)
+        self.start_allowed = True
+        self.progress = QProgressBar()
+        self.progress.setObjectName("SyncProgress")
+        self.progress.setAccessibleName("Synchronization progress")
+        root.addWidget(self.progress)
 
         summary_grid = QGridLayout()
         summary_grid.setContentsMargins(0, 0, 0, 0)
@@ -492,17 +484,22 @@ class SyncCenterWidget(QWidget):
             card = SyncMetricCard(label)
             self.summary_cards[name] = card
             summary_grid.addWidget(card, index // 4, index % 4)
-        root.addLayout(summary_grid)
+        self.activity_panel = QFrame()
+        activity = QVBoxLayout(self.activity_panel)
+        activity.setContentsMargins(0, 4, 0, 0)
+        activity.addLayout(summary_grid)
+        self.activity_panel.hide()
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setObjectName("SyncSourceSplitter")
         splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(10)
 
-        source_card = QFrame()
-        source_card.setObjectName("Card")
+        self.source_card = source_card = QFrame()
+        source_card.setObjectName("SourceColumn")
         source_layout = QVBoxLayout(source_card)
-        source_layout.setContentsMargins(14, 14, 14, 14)
-        source_layout.setSpacing(10)
+        source_layout.setContentsMargins(9, 10, 9, 10)
+        source_layout.setSpacing(8)
         source_header = QHBoxLayout()
         source_title = QLabel("Saved Sources")
         source_title.setObjectName("CardTitle")
@@ -512,7 +509,10 @@ class SyncCenterWidget(QWidget):
         source_header.addStretch(1)
         source_header.addWidget(self.source_count_label)
         source_layout.addLayout(source_header)
-
+        hint = QLabel("Check to enable · Ctrl+click to select several")
+        hint.setObjectName("TinyLabel")
+        hint.setWordWrap(True)
+        source_layout.addWidget(hint)
         self.source_list = QListWidget()
         self.source_list.setObjectName("SyncSourceList")
         self.source_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -524,18 +524,21 @@ class SyncCenterWidget(QWidget):
         self.source_list.currentItemChanged.connect(
             lambda _current, _previous: self._selection_changed()
         )
+        self.source_list.setMinimumHeight(102)
         source_layout.addWidget(self.source_list, 1)
-
-        ordering = QHBoxLayout()
+        ordering = QGridLayout()
         self.move_up_button = self._button("Move Up", "chevron-down")
         self.move_down_button = self._button("Move Down", "chevron-down")
+        up = self.move_up_button.icon().pixmap(QSize(18, 18), self.devicePixelRatioF())
+        self.move_up_button.setIcon(QIcon(up.transformed(QTransform().rotate(180))))
         self.move_up_button.setProperty("direction", "up")
         self.move_down_button.setProperty("direction", "down")
         self.move_up_button.clicked.connect(lambda: self._emit_move(-1))
         self.move_down_button.clicked.connect(lambda: self._emit_move(1))
-        ordering.addWidget(self.move_up_button)
-        ordering.addWidget(self.move_down_button)
-        ordering.addStretch(1)
+        ordering.addWidget(self.edit_button, 0, 0)
+        ordering.addWidget(self.remove_button, 0, 1)
+        ordering.addWidget(self.move_up_button, 1, 0)
+        ordering.addWidget(self.move_down_button, 1, 1)
         source_layout.addLayout(ordering)
 
         self.detail_stack = QStackedWidget()
@@ -554,17 +557,12 @@ class SyncCenterWidget(QWidget):
 
         splitter.addWidget(source_card)
         splitter.addWidget(self.detail_stack)
-        splitter.setStretchFactor(0, 4)
-        splitter.setStretchFactor(1, 5)
-        splitter.setSizes([460, 560])
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([410, 550])
         root.addWidget(splitter, 1)
-
-        operation_card = QFrame()
-        operation_card.setObjectName("Card")
-        operation_layout = QVBoxLayout(operation_card)
-        operation_layout.setContentsMargins(16, 14, 16, 14)
-        operation_layout.setSpacing(10)
-        action_row = QHBoxLayout()
+        self.detail_stack.setMinimumHeight(340)
+        self.detail_stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.sync_selected_button = self._button("Sync Selected", "sync", primary=True)
         self.sync_all_button = self._button("Sync All Enabled", "sync")
         self.stop_button = self._button("Stop After Current", "warning", danger=True)
@@ -573,19 +571,23 @@ class SyncCenterWidget(QWidget):
         self.sync_all_button.clicked.connect(self.sync_all_requested)
         self.stop_button.clicked.connect(self.stop_after_current_requested)
         self.clear_activity_button.clicked.connect(self.clear_activity_requested)
-        action_row.addWidget(self.sync_selected_button)
-        action_row.addWidget(self.sync_all_button)
-        action_row.addWidget(self.stop_button)
-        action_row.addWidget(self.clear_activity_button)
-        action_row.addStretch(1)
-        operation_layout.addLayout(action_row)
-
-        self.progress = QProgressBar()
-        self.progress.setObjectName("SyncProgress")
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setFormat("Ready")
-        operation_layout.addWidget(self.progress)
+        heading.addWidget(self.sync_selected_button)
+        heading.addWidget(self.sync_all_button)
+        heading.addWidget(self.stop_button)
+        footer = QHBoxLayout()
+        self.activity_button = self._button("Activity and totals", "history")
+        self.activity_button.setCheckable(True)
+        self.activity_button.toggled.connect(self.activity_panel.setVisible)
+        self.activity_button.toggled.connect(self.clear_activity_button.setVisible)
+        self.clear_activity_button.hide()
+        footer.addWidget(self.activity_button)
+        footer.addWidget(self.clear_activity_button)
+        scope = QLabel("Authorized public or unlisted YouTube playlists only.")
+        scope.setObjectName("TinyLabel")
+        scope.setWordWrap(True)
+        footer.addStretch(1)
+        footer.addWidget(scope)
+        root.addLayout(footer)
 
         self.activity_log = QTextEdit()
         self.activity_log.setObjectName("SyncLog")
@@ -595,9 +597,9 @@ class SyncCenterWidget(QWidget):
         self.activity_log.setPlaceholderText(
             "No source activity yet. Source progress will appear here."
         )
-        self.activity_log.setMaximumHeight(116)
-        operation_layout.addWidget(self.activity_log)
-        root.addWidget(operation_card)
+        self.activity_log.setFixedHeight(105)
+        activity.addWidget(self.activity_log)
+        root.addWidget(self.activity_panel)
 
         self.clear_activity_requested.connect(self.activity_log.clear)
         self.set_batch_state("idle")
@@ -615,7 +617,7 @@ class SyncCenterWidget(QWidget):
         button.setObjectName(
             "PrimaryButton" if primary else "DangerButton" if danger else "SoftButton"
         )
-        button.setIcon(ui_icon(icon_name, 18))
+        button.setIcon(ui_icon(icon_name, 18, color=COLORS["accent_ink"] if primary else COLORS["text_secondary"]))
         button.setAccessibleName(text)
         button.setToolTip(text)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -623,10 +625,10 @@ class SyncCenterWidget(QWidget):
 
     def _build_detail_panel(self) -> QFrame:
         panel = QFrame()
-        panel.setObjectName("Card")
+        panel.setObjectName("SourceColumn")
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(7)
 
         heading = QHBoxLayout()
         self.detail_name = ElidedLabel("Saved Source")
@@ -641,17 +643,18 @@ class SyncCenterWidget(QWidget):
         self.detail_remote_title.setObjectName("MutedLabel")
         self.detail_identity = QLabel()
         self.detail_identity.setObjectName("TinyLabel")
-        self.detail_destination = QLabel()
+        self.detail_destination = ElidedLabel()
         self.detail_destination.setObjectName("StatusLine")
-        self.detail_destination.setWordWrap(True)
-        self.detail_folder = QLabel()
+        self.detail_folder = ElidedLabel()
         self.detail_folder.setObjectName("StatusLine")
-        self.detail_folder.setWordWrap(True)
-        self.detail_quality_profile = QLabel()
+        self.detail_folder.setElideMode(Qt.ElideMiddle)
+        self.detail_quality_profile = ElidedLabel()
         self.detail_quality_profile.setObjectName("StatusLine")
-        self.detail_quality_profile.setWordWrap(True)
-        layout.addWidget(self.detail_remote_title)
+        for field in (self.detail_identity, self.detail_destination, self.detail_folder,
+                      self.detail_quality_profile, self.detail_status):
+            field.setTextFormat(Qt.PlainText)
         layout.addWidget(self.detail_identity)
+        layout.addWidget(self.detail_remote_title)
         layout.addWidget(self.detail_destination)
         layout.addWidget(self.detail_folder)
         layout.addWidget(self.detail_quality_profile)
@@ -671,10 +674,10 @@ class SyncCenterWidget(QWidget):
             metrics.addWidget(card, 0, index)
         layout.addLayout(metrics)
 
-        self.detail_error = QLabel("No current source error.")
+        self.detail_error = ElidedLabel("No current source error.")
         self.detail_error.setTextFormat(Qt.TextFormat.PlainText)
         self.detail_error.setObjectName("SyncSourceError")
-        self.detail_error.setWordWrap(True)
+        self.detail_error.setMaximumHeight(55)
         layout.addWidget(self.detail_error)
 
         self.detail_tabs = QTabWidget()
@@ -686,6 +689,7 @@ class SyncCenterWidget(QWidget):
         self.failure_history.setObjectName("SyncFailureList")
         self.failure_history.setAccessibleName("Source-specific unresolved failures")
         self.linked_files = QListWidget()
+        self.linked_files.setObjectName("SyncLinkedFiles")
         self.linked_files.setAccessibleName("Linked library files. Press Enter to show in folder.")
         self.linked_files.setToolTip("Double-click or press Enter to show the file's folder.")
         self.linked_files.itemActivated.connect(self._reveal_linked_file)
@@ -694,10 +698,12 @@ class SyncCenterWidget(QWidget):
         self.source_activity.setReadOnly(True)
         self.source_activity.setAccessibleName("Source-specific activity")
         self.source_activity.document().setMaximumBlockCount(100)
-        self.detail_tabs.addTab(self.run_history, "Recent Runs")
+        self.detail_tabs.addTab(self.linked_files, "Files")
+        self.detail_tabs.addTab(self.run_history, "Runs")
         self.detail_tabs.addTab(self.failure_history, "Failures")
         self.detail_tabs.addTab(self.source_activity, "Activity")
-        self.detail_tabs.addTab(self.linked_files, "Files")
+        self.detail_tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.detail_tabs.setMinimumHeight(100)
         layout.addWidget(self.detail_tabs, 1)
         detail_actions = QHBoxLayout()
         self.clear_source_failures_button = self._button(
@@ -708,12 +714,32 @@ class SyncCenterWidget(QWidget):
         self.clear_source_failures_button.clicked.connect(
             self._emit_clear_source_failures
         )
+        self.reveal_button = self._button("Show in Folder", "folder")
+        self.reveal_button.setEnabled(False)
+        self.reveal_button.clicked.connect(lambda: self._reveal_linked_file(self.linked_files.currentItem()))
+        self.linked_files.currentItemChanged.connect(self._file_selection)
+        self.detail_tabs.currentChanged.connect(self._show_detail_actions)
+        detail_actions.addWidget(self.reveal_button)
         detail_actions.addWidget(self.clear_source_failures_button)
         detail_actions.addStretch(1)
         layout.addLayout(detail_actions)
+        self._show_detail_actions()
         return panel
 
-    def _reveal_linked_file(self, item: QListWidgetItem) -> None:
+    def _file_selection(self, *_args):
+        item = self.linked_files.currentItem()
+        self.reveal_button.setEnabled(item is not None and item.data(Qt.UserRole) is not None)
+
+    def _show_detail_actions(self, *_args):
+        tab = self.detail_tabs.currentWidget()
+        self.reveal_button.setVisible(tab is self.linked_files)
+        self.clear_source_failures_button.setVisible(tab is self.failure_history)
+        if hasattr(self, "detail_panel"):
+            self.detail_stack.setMinimumHeight(max(340, self.detail_panel.minimumSizeHint().height()))
+
+    def _reveal_linked_file(self, item: QListWidgetItem | None) -> None:
+        if item is None:
+            return
         track_id = item.data(Qt.ItemDataRole.UserRole)
         if track_id is not None:
             self.reveal_track_requested.emit(int(track_id))
@@ -750,7 +776,9 @@ class SyncCenterWidget(QWidget):
                     f"{'enabled' if view.enabled else 'disabled'}",
                 )
                 item.setToolTip(
-                    f"{view.display_label}\n{view.destination_label}\n{view.status_label}"
+                    f"<qt>{escape(view.display_label)}<br>{escape(view.destination_label)}<br>"
+                    f"{escape(view.status_label)}<br>{view.downloaded_count} downloaded, "
+                    f"{view.imported_count} imported, {view.unresolved_failure_count} unresolved</qt>"
                 )
                 self.source_list.addItem(item)
                 if view.id in previous:
@@ -762,6 +790,8 @@ class SyncCenterWidget(QWidget):
 
         count = len(self._sources)
         self.source_count_label.setText(f"{count} source{'s' if count != 1 else ''}")
+        self.source_card.setVisible(bool(count))
+        self.add_button.setVisible(bool(count))
         if count == 0:
             self.detail_stack.setCurrentWidget(self.empty_state)
         elif self.source_list.currentItem() is None:
@@ -798,11 +828,13 @@ class SyncCenterWidget(QWidget):
         view = source if isinstance(source, SyncSourceView) else SyncSourceView.from_source(source)
         self.detail_stack.setCurrentWidget(self.detail_panel)
         self.detail_name.setText(view.display_label)
-        self.detail_remote_title.setText(
-            view.remote_title or "Remote title will appear after a successful synchronization."
-        )
-        self.detail_identity.setText(
-            f"{_friendly_source_kind(view.source_kind)} • ID {view.shortened_external_id}"
+        self.detail_remote_title.setText(view.remote_title or "")
+        self.detail_remote_title.setVisible(bool(view.remote_title and view.remote_title != view.display_label))
+        self.detail_identity.setText("Last sync: " + _format_timestamp(view.last_sync_at) if view.last_sync_at
+                                     else "No completed sync yet")
+        self.detail_identity.setToolTip(
+            f"<qt>{escape(_friendly_source_kind(view.source_kind))} · "
+            f"ID {escape(view.shortened_external_id)}</qt>"
         )
         self.detail_destination.setText(f"Destination: {view.destination_label}")
         relative_folder = view.download_folder or "Assigned from the YouTube playlist title on next sync"
@@ -827,7 +859,10 @@ class SyncCenterWidget(QWidget):
             f"Latest issue: {view.last_error}" if view.last_error else "No current source error."
         )
         self.detail_error.setProperty("hasError", bool(view.last_error))
+        self.detail_error.setVisible(bool(view.last_error))
         repolish(self.detail_error)
+        # Keep tab actions reachable even with a remote title and an error.
+        self.detail_stack.setMinimumHeight(max(340, self.detail_panel.minimumSizeHint().height()))
 
         self.run_history.clear()
         for run in runs[:25]:
@@ -863,6 +898,8 @@ class SyncCenterWidget(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, int(_value(track, "id")))
             item.setToolTip("Show in Folder · Double-click or press Enter")
             self.linked_files.addItem(item)
+        if self.linked_files.count():
+            self.linked_files.setCurrentRow(0)
         if not linked_files:
             self.linked_files.addItem("No library tracks linked to this source yet.")
 
@@ -914,6 +951,10 @@ class SyncCenterWidget(QWidget):
         self.progress.setFormat(label)
         self.stop_button.setEnabled(self._batch_active)
         self._update_actions()
+        self.progress.setVisible(normalized != "idle")
+        self.sync_selected_button.setVisible(not self._batch_active)
+        self.sync_all_button.setVisible(not self._batch_active)
+        self.stop_button.setVisible(self._batch_active)
 
     def append_activity(self, message: object) -> None:
         text = str(message or "").strip()
@@ -1065,12 +1106,12 @@ class SyncCenterWidget(QWidget):
             and 0 <= current_index < len(ordered_ids) - 1
         )
         self.sync_selected_button.setEnabled(
-            bool(selected)
+            self.start_allowed and bool(selected)
             and not self._batch_active
             and any(self._sources.get(source_id) and self._sources[source_id].enabled for source_id in selected)
         )
         self.sync_all_button.setEnabled(
-            not self._batch_active and any(source.enabled for source in self._sources.values())
+            self.start_allowed and not self._batch_active and any(source.enabled for source in self._sources.values())
         )
         self.add_button.setEnabled(not self._batch_active)
         self.stop_button.setEnabled(self._batch_active)

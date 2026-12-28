@@ -63,7 +63,7 @@ def test_saved_source_quality_override_round_trips_through_editor_and_service(
         widget = SyncCenterWidget()
         widget.set_sources([updated])
         widget.set_source_detail(updated)
-        assert widget.detail_quality_profile.text() == (
+        assert widget.detail_quality_profile.fullText() == (
             "Future Download Quality: Best Original"
         )
         reopened.close()

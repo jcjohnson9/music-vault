@@ -58,10 +58,12 @@ acquisition stack and truthful stage-specific failure reporting. See
 [acquisition capability and disposable verification](docs/ACQUISITION.md).
 This development work does not update the immutable public v1.0.0 release.
 
-The V1.1 listening workspace adds local global search (`Ctrl+K`), Back/Forward
-navigation (`Alt+Left` / `Alt+Right`), and a visible queue (`Ctrl+Shift+Q`).
-Tracks use a stable-ID, model-backed list with visible-only artwork. Click a
-column header to cycle ascending, descending, then original context order.
+The V1.1 [Listening Room](docs/LISTENING_WORKSPACE.md) opens on Tracks.
+Type to filter the current view (`Ctrl+F`), or use `Ctrl+K` for the entire
+library and commands. Follow an album or artist and return with `Alt+Left`
+or `Alt+Right`. Click the current sleeve or title to return to its list.
+Click a heading to cycle the sort or right-click for Year. Use `Ctrl+Shift+Q`
+to show the queue and `Esc` to dismiss it.
 Queue edits support remove, move up/down, clear and one-level Undo; playback
 or a new addition expires Undo. “Add to queue” appends in FIFO order, and the
 original playback context resumes after queued tracks finish. Search and
@@ -72,7 +74,7 @@ them. You can type into search while the local index builds. Folder imports
 and embedded artwork scans run in the background; **Stop** finishes the
 current item and keeps the work already saved.
 
-Settings → YouTube Sync shows whether a key is stored, never its value.
+Settings → Providers → YouTube Sync shows whether a key is stored, never its value.
 Use **Save Key** to add or replace it and **Remove Key** to clear it.
 **Save Settings** does not change the key. The previous valid configuration
 is kept in a private, sanitized `music_vault_config.json.bak`. Recovery

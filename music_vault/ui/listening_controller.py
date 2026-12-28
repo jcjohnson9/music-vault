@@ -5,24 +5,45 @@ editing uses the same list consumed by the existing transport methods.
 """
 from __future__ import annotations
 
-from pathlib import Path
+from collections import OrderedDict
 from dataclasses import replace
+from functools import partial
+import sqlite3
+from weakref import ref
 
 from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QInputDialog
 
 from music_vault.core.library_browser import (
-    query_album_tracks, query_artist_track_sections, normalize_identity,
+    artist_credit_is_browser_visible, normalize_identity, query_album_tracks,
+    query_artist_track_sections,
 )
 from music_vault.core.navigation import NavigationHistory, Route, ViewState
+from music_vault.metadata.canonical_albums import is_uncatalogued_album
 from music_vault.core.playback_state import is_track_file
 from music_vault.core.queue_editor import preview_continuation
 from music_vault.core.quick_search import LocalSearchIndex, SearchEntity
 from music_vault.ui.queue_panel import QueuePanel, QueueTrackLabel
+from music_vault.core.search_catalog import load_search_catalog
+from music_vault.ui.track_list import TrackRow
+from music_vault.ui.icons import ui_icon
+from music_vault.ui.listening_room import ArrowButton, RoomSearch
+from music_vault.ui.metadata_tasks import MetadataTaskRunner
 from music_vault.ui.quick_search import QuickSearchDialog
 from music_vault.ui.media_grid import MediaRole
 from music_vault.ui.search_session import SearchCache, SearchSession
+
+
+def _unavailable(paths, cancelled):
+    """Offline disks may block a stat. Never make a transport click wait on one."""
+    missing = set()
+    for track_id, path in paths.items():
+        if cancelled.is_set():
+            break
+        if not is_track_file(path):
+            missing.add(track_id)
+    return missing
 
 
 class ListeningController(QObject):
@@ -37,14 +58,25 @@ class ListeningController(QObject):
         self._shortcuts = []
         self.content_route = Route()
         self._browser_restore = None
+        self._focus_history = OrderedDict()
+        self._queue_return = None
+        self._related = MetadataTaskRunner(self, max_workers=1)
+        self._related.completed.connect(self._related_loaded)
+        self._link = None
+        self._queue_check = MetadataTaskRunner(self, max_workers=1)
+        self._queue_check.completed.connect(self._checked_queue)
+        self._probe_id = None
+        self._presentation = None
 
     def navigation_bar(self):
         bar = QFrame(self.host)
-        bar.setObjectName("ListeningNavigation")
+        bar.setObjectName("RoomNavigation")
+        bar.setFixedHeight(60)
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(2, 0, 2, 0)
-        self.back_button = QPushButton("‹", bar)
-        self.forward_button = QPushButton("›", bar)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
+        self.back_button = ArrowButton(-1, bar)
+        self.forward_button = ArrowButton(1, bar)
         for button, label, callback in (
             (self.back_button, "Back (Alt+Left)", self.back),
             (self.forward_button, "Forward (Alt+Right)", self.forward),
@@ -54,19 +86,30 @@ class ListeningController(QObject):
             button.setToolTip(label)
             button.clicked.connect(callback)
             layout.addWidget(button)
-        self.search_button = QPushButton("Search your music   Ctrl+K", bar)
-        self.search_button.setAccessibleName("Search Music Vault")
-        self.search_button.clicked.connect(self.open_search)
-        layout.addWidget(self.search_button, 1)
-        self.queue_button = QPushButton("Queue", bar)
+        self.search = RoomSearch(self.host, bar)
+        layout.addSpacing(6)
+        layout.addWidget(self.search, 10)
+        self.search_button = QPushButton("Ctrl+K", bar)
+        self.search_button.setAccessibleName("Search all music and commands")
+        self.search_button.setToolTip("Search all music and commands (Ctrl+K)")
+        self.search_button.setCursor(Qt.PointingHandCursor)
+        self.search_button.setFixedHeight(32)
+        self.search_button.clicked.connect(self.search.global_search)
+        layout.addWidget(self.search_button)
+        layout.addStretch(1)
+        self.host.import_btn.setFixedHeight(32)
+        layout.addWidget(self.host.import_btn)
+        self.queue_button = QPushButton("0", bar)
+        self.queue_button.setIcon(ui_icon("queue-next", 17))
+        self.queue_button.setObjectName("QueueButton")
         self.queue_button.setAccessibleName("Show playback queue")
         self.queue_button.setCheckable(True)
         self.queue_button.setToolTip("Show or hide queue (Ctrl+Shift+Q)")
         self.queue_button.clicked.connect(self.toggle_queue)
-        layout.addWidget(self.queue_button)
         for sequence, callback in (
-            ("Ctrl+K", self.open_search), ("Alt+Left", self.back),
-            ("Alt+Right", self.forward), ("Ctrl+Shift+Q", self.toggle_queue),
+            ("Ctrl+K", self.search.global_search), ("Ctrl+F", self.search.focus_filter),
+            ("Alt+Left", self.back), ("Alt+Right", self.forward),
+            ("Ctrl+Shift+Q", self.toggle_queue),
         ):
             shortcut = QShortcut(QKeySequence(sequence), self.host)
             shortcut.activated.connect(callback)
@@ -74,9 +117,17 @@ class ListeningController(QObject):
         self._update_navigation()
         return bar
 
+    def update_toolbar(self, *_args):
+        local = self.host.pages.currentIndex() == 0
+        self.search.update_scope()
+        self.search_button.setText("Ctrl+K" if local else "Search all music    Ctrl+K")
+        self.host.import_btn.setVisible(local)
+        self.host.import_btn.setText("Import" if self.host.width() >= 1220 else "")
+        if self.panel:
+            self.host.position_queue()
+
     def queue_panel(self):
-        self.panel = QueuePanel(self.host)
-        self.panel.setMaximumWidth(430)
+        self.panel = QueuePanel(self.host, cache=self.host.thumbnail_cache)
         self.panel.remove_requested.connect(lambda token, rev: self._edit_queue("remove", token, rev))
         self.panel.move_requested.connect(lambda token, before, rev: self._edit_queue("move", token, before, rev))
         self.panel.clear_requested.connect(lambda rev: self._edit_queue("clear", rev))
@@ -87,22 +138,46 @@ class ListeningController(QObject):
         return self.panel
 
     def toggle_queue(self):
-        if self.panel is None:
-            return
-        self.panel.setVisible(not self.panel.isVisible())
-        self.queue_button.setChecked(self.panel.isVisible())
-        self.refresh_queue()
+        if self.panel is not None and self.panel.isVisible():
+            self.hide_queue()
+        else:
+            self.open_queue()
+
+    def _focus_ref(self):
+        widget = self.host.focusWidget()
+        return ref(widget) if widget is not None else None
+
+    @staticmethod
+    def _restore_focus(saved, fallback=None):
+        target = saved() if saved else None
+        try:
+            if target is not None and target.isVisible() and target.isEnabled():
+                target.setFocus(Qt.ShortcutFocusReason)
+                return
+        except RuntimeError:
+            # Lazy controls can be replaced while another page owns focus.
+            pass
+        if fallback is not None and fallback.isVisible():
+            fallback.setFocus(Qt.ShortcutFocusReason)
 
     def hide_queue(self):
+        self._queue_check.cancel_all()
+        self._probe_id = self._presentation = None
         self.panel.hide()
         self.queue_button.setChecked(False)
-        self.queue_button.setFocus()
+        self._restore_focus(self._queue_return, self.queue_button)
+        self._queue_return = None
 
     def open_queue(self):
         if self.panel is not None:
+            if not self.panel.isVisible():
+                self._queue_return = self._focus_ref()
+            self.host.position_queue()
             self.panel.show()
             self.queue_button.setChecked(True)
             self.refresh_queue()
+            control = self.panel.queue_list if self.host.manual_queue else self.panel.close_button
+            control.setFocus(Qt.ShortcutFocusReason)
 
     def _edit_queue(self, method, *args):
         editor = self.host._manual_queue_editor()
@@ -129,20 +204,52 @@ class ListeningController(QObject):
         ids.update(continuation.track_ids[:self.panel.PREVIEW_LIMIT])
         if host.current_track_id is not None:
             ids.add(host.current_track_id)
-        for track_id in ids:
-            row = host.db.get_track(track_id)
-            if row:
-                labels[track_id] = QueueTrackLabel(
-                    row["title"] or Path(row["path"]).stem,
-                    row["artist"] or "", is_track_file(row["path"]),
-                )
-        current = labels.get(host.current_track_id)
-        self.panel.set_snapshot(
-            snapshot, labels, current.title if current else None,
-            current.artist if current else None, continuation,
+        rows = []
+        ordered = sorted(ids)
+        try:
+            for start in range(0, len(ordered), 450):
+                chunk = ordered[start:start + 450]
+                keys = ",".join("?" for _ in chunk)
+                rows.extend(host.db.conn.execute(
+                    f"""SELECT id, title, artist, path, cover_path, duration_seconds
+                        FROM tracks WHERE id IN ({keys})""", chunk,
+                ))
+            rows = host._with_cover_sources(rows)
+        except sqlite3.Error:
+            host.statusBar().showMessage("Queue details are temporarily unavailable.", 3000)
+            rows = []
+        paths = {}
+        for row in rows:
+            track = TrackRow.from_record(row)
+            paths[track.id] = row["path"]
+            labels[track.id] = QueueTrackLabel(
+                track.title, track.artist, True, track.duration, track.cover_path, track.cover_alternatives,
+            )
+        self._queue_check.cancel_all()
+        self._probe_id = None
+        self._presentation = (
+            snapshot, labels, host.current_track_id, continuation,
             str(context.get("playlist_name") or "No playback context"),
             isinstance(context.get("route"), Route),
         )
+        self._show_queue(*self._presentation)
+        if paths:
+            self._probe_id = self._queue_check.submit("queue_paths", partial(_unavailable, paths))
+
+    def _show_queue(self, snapshot, labels, current_id, continuation, context, can_return):
+        current = labels.get(current_id)
+        self.panel.set_snapshot(
+            snapshot, labels, current.title if current else None,
+            current.artist if current else None, continuation, context, can_return, current=current,
+        )
+
+    def _checked_queue(self, result):
+        if self._probe_id != result.request_id or not self._presentation or not result.value:
+            return
+        snapshot, labels, *rest = self._presentation
+        for key in result.value:
+            labels[key] = replace(labels[key], available=False)
+        self._show_queue(snapshot, labels, *rest)
 
     def _capture_view(self):
         host = self.host
@@ -164,9 +271,18 @@ class ListeningController(QObject):
 
     def _remember(self):
         if not self.restoring:
-            self.history.save(self._capture_view())
+            state = self._capture_view()
+            self.history.save(state)
+            saved = self._focus_ref()
+            if saved and saved() not in (self.back_button, self.forward_button):
+                self._focus_history[state.route] = saved
+                self._focus_history.move_to_end(state.route)
+                if len(self._focus_history) > self.history.limit:
+                    self._focus_history.popitem(last=False)
 
     def navigate(self, route: Route):
+        if self.panel.isVisible() and (self.host._floating_queue or route.kind in {"settings", "sync"}):
+            self.hide_queue()
         self._remember()
         self._show(self.history.visit(route))
 
@@ -174,16 +290,17 @@ class ListeningController(QObject):
         self._remember()
         state = self.history.back()
         if state is not None:
-            self._show(state)
+            self._show(state, restore_focus=True)
 
     def forward(self):
         self._remember()
         state = self.history.forward()
         if state is not None:
-            self._show(state)
+            self._show(state, restore_focus=True)
 
-    def _show(self, state: ViewState):
+    def _show(self, state: ViewState, *, restore_focus=False):
         host, route = self.host, state.route
+        self._cancel_link()
         self._browser_restore = state if route.kind in {"albums", "artists"} else None
         self.restoring = True
         try:
@@ -223,6 +340,9 @@ class ListeningController(QObject):
         finally:
             self.restoring = False
         self._update_navigation()
+        if restore_focus:
+            fallback = host.browser_view if route.kind in {"albums", "artists"} else host.library_table
+            self._restore_focus(self._focus_history.get(route), fallback)
 
     def restore_browser_view(self, kind):
         """Restore canonical selection only after an accepted summary is applied."""
@@ -276,9 +396,22 @@ class ListeningController(QObject):
             self.forward_button.setEnabled(self.history.can_forward)
 
     def return_to_context(self):
-        route = (self.host.base_playback_context or {}).get("route")
-        if isinstance(route, Route):
-            self.navigate(route)
+        host = self.host
+        context = host.base_playback_context or {}
+        route = context.get("route")
+        if not isinstance(route, Route):
+            host.statusBar().showMessage("Start a track to return to its list.", 3000)
+            return
+        self._remember()
+        state = self.history.visit(route)
+        view = context.get("view")
+        if isinstance(view, ViewState) and view.route == route:
+            state = view
+        self._show(state)
+        track_id = context.get("current_track_id")
+        if track_id is not None and host.library_table.select_track(track_id):
+            host.library_table.scroll_to_track(track_id)
+            host.library_table.setFocus(Qt.ShortcutFocusReason)
 
     def search_index(self) -> LocalSearchIndex:
         return self._search_cache.get_index()
@@ -286,11 +419,15 @@ class ListeningController(QObject):
     def close_search(self):
         if self._search_dialog is not None:
             self._search_dialog.reject()
+        self._cancel_link()
+        self._queue_check.cancel_all()
+        self._probe_id = self._presentation = None
 
     def open_search(self, _checked=False, *, query=""):
         if self._search_dialog is not None:
             self._search_dialog.query_edit.setFocus()
             return
+        origin = self._focus_ref()
         dialog = QuickSearchDialog(None, self.host)
         self._search_dialog = dialog
         session = SearchSession(dialog, self._search_cache)
@@ -301,7 +438,8 @@ class ListeningController(QObject):
         if query:
             dialog.query_edit.setText(query)
         try:
-            dialog.exec()
+            if not dialog.exec():
+                self._restore_focus(origin)
         finally:
             self._search_dialog = None
             session.close()
@@ -366,30 +504,139 @@ class ListeningController(QObject):
         self.refresh_queue()
         return played
 
+    def row_action(self, track_id, action):
+        host = self.host
+        if host.pages.currentIndex() != 0 or not host.library_table_is_currently_visible():
+            return
+        if track_id is None or host.library_table.row_for_track_id(track_id) is None:
+            return
+        self._cancel_link()
+        if action == "like":
+            host.listening_library.toggle_favorite(track_id)
+        elif action == "play":
+            host.play_track_by_id(track_id)
+        elif action in ("artist", "album"):
+            host.library_table.select_track(track_id)
+            self._go_related(track_id, action == "artist")
+
+    def detail_summary(self):
+        route = self.content_route
+        kind = {"album_tracks": "albums", "artist_tracks": "artists"}.get(route.kind)
+        if not kind:
+            return None
+        if self.host._browser_model_revisions[kind] is not None:
+            summary = self.host._browser_summary_maps[kind].get(route.entity_key.browser_key)
+            if summary:
+                return summary
+        catalog = self._search_cache.catalog
+        if catalog:
+            try:
+                if self._search_cache.stamp == self._search_cache.revision():
+                    return next((item for item in getattr(catalog, kind) if item.key == route.entity_key), None)
+            except sqlite3.Error:
+                pass
+        return None
+
+    def _cancel_link(self):
+        self._link = None
+        self._related.cancel_all()
+
     def _go_related(self, track_id, artist):
+        self._cancel_link()
+        cache = self._search_cache
+        try:
+            stamp = cache.revision()
+            if cache.catalog is not None and cache.stamp == stamp:
+                self._open_credit(track_id, artist, cache.catalog)
+                return
+        except sqlite3.Error:
+            self._link_unavailable()
+            return
+        # A click from a cold library must not build the full search index
+        # on the GUI thread. The worker sees only a path and cancellation flag.
+        job = self._related.submit("local_catalog", partial(load_search_catalog, cache.db.db_path))
+        self._link = job, stamp, track_id, artist
+
+    def _link_unavailable(self):
+        self.host.statusBar().showMessage("The library changed or is busy. Try that link again.", 4000)
+
+    def _related_loaded(self, result):
+        if not self._link or self._link[0] != result.request_id:
+            return
+        _, stamp, track_id, artist = self._link
+        self._link = None
+        cache = self._search_cache
+        try:
+            if result.error or stamp != cache.revision():
+                self._link_unavailable()
+                return
+            cache.catalog, cache.stamp = result.value, stamp
+            self._open_credit(track_id, artist, cache.catalog)
+        except sqlite3.Error:
+            self._link_unavailable()
+
+    def _open_credit(self, track_id, artist, catalog):
         row = self.host.db.get_track(track_id)
         if row is None:
             return
-        catalog = self._search_cache.catalog
-        if catalog is None:
-            return
         conn = self.host.db.conn
         if artist:
-            ids = {int(item[0]) for item in conn.execute("SELECT artist_id FROM track_artist_credits WHERE track_id=? AND role='primary'", (track_id,))}
-            choices = [item for item in catalog.artists if ids.intersection(item.key.cluster_artist_ids or (item.key.artist_id,))]
-            if not ids:
-                choices = [item for item in catalog.artists if item.key.normalized_name == normalize_identity(row["artist"])]
+            credits = conn.execute(
+                """SELECT artist_id, role, provenance, is_manual, is_locked
+                   FROM track_artist_credits WHERE track_id=?""", (track_id,),
+            ).fetchall()
+            if credits:
+                ids = {
+                    int(item[0]) for item in credits if item[1] == "primary"
+                    and artist_credit_is_browser_visible(*item[2:])
+                }
+                choices = [
+                    item for item in catalog.artists
+                    if ids.intersection(item.key.cluster_artist_ids or (item.key.artist_id,))
+                ]
+            else:
+                field = conn.execute(
+                    """SELECT provenance, is_manual, is_locked FROM track_metadata_fields
+                       WHERE track_id=? AND field_name='artist'""", (track_id,),
+                ).fetchone()
+                choices = []
+                if field is None or artist_credit_is_browser_visible(*field):
+                    choices = [
+                        item for item in catalog.artists
+                        if item.key.normalized_name == normalize_identity(row["artist"])
+                    ]
+            if not choices:
+                self.host.statusBar().showMessage("No verified artist for this track. Check Edit Metadata.", 4000)
+                return
         else:
-            ids = {int(item[0]) for item in conn.execute("SELECT canonical_album_id FROM track_album_memberships WHERE track_id=?", (track_id,))}
+            ids = {int(item[0]) for item in conn.execute(
+                "SELECT canonical_album_id FROM track_album_memberships WHERE track_id=?", (track_id,)
+            )}
             choices = [item for item in catalog.albums if item.key.canonical_album_id in ids]
-            if not ids:
-                choices = [item for item in catalog.albums if item.key.title_key == normalize_identity(row["album"]) and item.key.artist_key == normalize_identity(row["album_artist"] or row["artist"])]
+            if not ids and is_uncatalogued_album(row["album"]):
+                choices = [item for item in catalog.albums if item.key.virtual_kind == "singles_uncatalogued"]
+            elif not ids:
+                key = (
+                    normalize_identity(row["album"]),
+                    normalize_identity(row["album_artist"]) or normalize_identity(row["artist"]),
+                    str(row["year"] or "").strip(),
+                )
+                choices = [
+                    item for item in catalog.albums
+                    if not item.key.canonical_album_id
+                    and (item.key.title_key, item.key.artist_key, item.key.year_key) == key
+                ]
         if not choices:
-            self.navigate(Route("artists" if artist else "albums", label="Artists" if artist else "Albums"))
+            self.navigate(Route("albums", label="Albums"))
             return
         selected = choices[0]
         if len(choices) > 1:
-            labels = [f"{index + 1}. {item.display_name if artist else item.album_title}" for index, item in enumerate(choices)]
+            labels = [
+                f"{index + 1}. " + (item.display_name if artist else " · ".join(filter(None, (
+                    item.album_title, item.album_artist, str(item.canonical_year or ""),
+                ))))
+                for index, item in enumerate(choices)
+            ]
             choice, accepted = QInputDialog.getItem(self.host, "Choose context", "Related artist" if artist else "Related album", labels, 0, False)
             if not accepted:
                 return

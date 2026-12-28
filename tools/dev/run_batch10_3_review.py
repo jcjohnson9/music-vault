@@ -66,7 +66,7 @@ SCENES = (
         720,
         1.0,
         "Canonical artist detail renders primary tracks",
-        ("Glass Horizon", "Artist view", "Tracks", "Harbor Lights"),
+        ("Glass Horizon", "ARTIST", "Tracks", "Harbor Lights"),
     ),
     ReviewScene(
         "artist_featured_on",
@@ -114,7 +114,7 @@ SCENES = (
         1080,
         1.0,
         "Corrected artist identity retains the live version as track metadata",
-        ("Cedar Signal", "Live at North Hall", "Artist view"),
+        ("Cedar Signal", "Live at North Hall", "ARTIST"),
     ),
     ReviewScene(
         "missing_portrait_150",
@@ -934,6 +934,7 @@ def _prepare_scene(runtime: ReviewRuntime, scene: ReviewScene, app):
 
 
 def _widget_texts(widget) -> list[str]:
+    from music_vault.ui.track_list import TrackTableView
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import (
         QAbstractButton,
@@ -977,6 +978,11 @@ def _widget_texts(widget) -> list[str]:
                 value = model.index(row, column).data(Qt.ItemDataRole.DisplayRole)
                 if value is not None:
                     texts.append(str(value))
+                # A narrow track delegate paints the artist inside the title
+                # cell. Inspect that visible line, not hidden album/path data.
+                if column == 0 and isinstance(table, TrackTableView) and table.stacked:
+                    artist = model.index(row, 1).data(Qt.ItemDataRole.DisplayRole)
+                    texts.append(str(artist or "Unknown Artist"))
     return texts
 
 
@@ -1011,7 +1017,7 @@ def _validate_scene(target, runtime: ReviewRuntime, scene: ReviewScene) -> dict[
             for item in window.album_browser_model.items()
             if item.title == "Measured Distance"
         ]
-        if len(matches) != 1 or not matches[0].subtitle.startswith("3 editions"):
+        if len(matches) != 1 or matches[0].facts.split("·", 1)[0].strip() != "3 editions":
             raise RuntimeError("Canonical album grid did not render one three-edition card.")
         semantic_checks += 1
     elif scene.name == "canonical_album_editions":
@@ -1032,6 +1038,8 @@ def _validate_scene(target, runtime: ReviewRuntime, scene: ReviewScene) -> dict[
         }[scene.name]
         if (
             window.current_view_kind != "artist_tracks"
+            or not window.heading.kind.isVisibleTo(window)
+            or window.heading.kind.text() != "ARTIST"
             or str(window.artist_section_selector.currentData()) != expected
             or window.library_table.total_track_count() < 1
         ):
@@ -1073,6 +1081,8 @@ def _validate_scene(target, runtime: ReviewRuntime, scene: ReviewScene) -> dict[
             raise RuntimeError("Soundtrack and score canonical works were not distinct.")
         semantic_checks += 1
     elif scene.name == "malformed_artist_repair":
+        if not window.heading.kind.isVisibleTo(window) or window.heading.kind.text() != "ARTIST":
+            raise RuntimeError("The corrected artist heading was not visible.")
         row = window.db.conn.execute(
             "SELECT artist,version_type,version_label FROM tracks WHERE id=?",
             (runtime.track_ids["cedar_live"],),

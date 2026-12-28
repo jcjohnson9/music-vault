@@ -115,6 +115,7 @@ _BATCH10_REVIEW_MARKER = "synthetic_batch10_smoke.json"
 
 SCENE_LABELS = {
     "library": "Library",
+    "listening_room": "Listening Room — Keyboard & Queue",
     "albums": "Albums",
     "artists": "Artists",
     "artists_fetch_disabled": "Artists — Fetch Disabled",
@@ -4939,6 +4940,18 @@ def prepare_review_scene(window: object, scene: str) -> None:
         _prepare_batch10_managed_playlist_scene(window)
     elif scene in MULTI_SOURCE_REVIEW_SCENES:
         _prepare_batch10_sync_scene(window, scene)
+    elif scene == "listening_room":
+        from music_vault.core.navigation import Route
+
+        if any(os.environ.get(flag) != "1" for flag in (
+            "MUSIC_VAULT_ACCEPTANCE_NO_NETWORK", "MUSIC_VAULT_ACCEPTANCE_NO_SECRETS",
+        )):
+            raise ReviewPlanError("Listening review requires both isolated runtime guards.")
+        marker = Path(window.db.db_path).parent.parent / "synthetic_listening_review"
+        if not marker.is_file() or marker.read_bytes() != b"listening-room-fixture":
+            raise ReviewPlanError("Missing disposable listening fixture marker.")
+        window.listening.navigate(Route())
+        window.search_box.clear()
     elif scene == "library":
         _set_page(window, "library_page")
         search = getattr(window, "search_box", None)
@@ -5110,8 +5123,45 @@ def review_scene_ready(window: object, scene: str) -> bool:
     return True
 
 
+def _exercise_listening_room(window) -> None:
+    """Send keys only inside this verified, disposable Qt window. No global input."""
+    table, panel = window.library_table, window.listening.panel
+    if window.manual_queue or table.visible_track_count() < 10 or not window.player.source().isEmpty():
+        raise ReviewPlanError("Expected ten or more idle fixture tracks and an empty queue.")
+    _send_review_key(window, Qt.Key_F, modifiers=Qt.ControlModifier)
+    if window.focusWidget() is not window.search_box:
+        raise ReviewPlanError("The packaged filter shortcut was not routed.")
+    window.search_box.setText("no-synthetic-track-matches-this-query")
+    if not window.search_empty_state.isVisible():
+        raise ReviewPlanError("The packaged filter did not show the empty result.")
+    _send_review_key(window.search_box, Qt.Key_Escape)
+    if window.search_box.text() or not table.isVisible():
+        raise ReviewPlanError("Escape did not restore the table.")
+    table.setFocus()
+    ids = [table.track_id_at(row) for row in (0, 1, 0)]
+    for track_id in ids:
+        table.select_track(track_id)
+        window.queue_next_btn.click()
+    _send_review_key(window, Qt.Key_Q, modifiers=Qt.ControlModifier | Qt.ShiftModifier)
+    if not panel.isVisible() or list(window.manual_queue) != ids:
+        raise ReviewPlanError("The packaged queue failed to preserve duplicate entries.")
+    if window.focusWidget() is not panel.queue_list:
+        raise ReviewPlanError("Queue entries did not take keyboard focus.")
+    _send_review_key(panel.queue_list, Qt.Key_Escape)
+    if panel.isVisible():
+        raise ReviewPlanError("Escape did not dismiss the queue.")
+    if window.focusWidget() is not table:
+        raise ReviewPlanError("Focus did not return from the queue.")
+    window.listening.open_queue()
+    window.statusBar().clearMessage()
+
+
 def finalize_review_scene(window: object, scene: str) -> None:
     """Apply deterministic focus/loading presentation after async work settles."""
+
+    if scene == "listening_room":
+        _exercise_listening_room(window)
+        return
 
     if scene in METADATA_REVIEW_SCENES:
         dialog = getattr(window, "_review_metadata_dialog", None)
@@ -5824,6 +5874,25 @@ class UIReviewController(QObject):
                 "captured_height": pixmap.height(),
                 "sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
             }
+            if scene == "listening_room":
+                table, panel = self.window.library_table, self.window.listening.panel
+                rows = table.viewport().height() // table.rowHeight(0)
+                if (not self.window.player.source().isEmpty() or panel.queue_list.count() != 3
+                        or table.horizontalScrollBar().maximum() or rows < (10 if size.height >= 860 else 6)):
+                    raise ReviewPlanError("Listening review failed its packaged layout or idle-state contract.")
+                capture["listening_room"] = {
+                    "full_rows": rows,
+                    "filter_escape": True,
+                    "duplicate_fifo": True,
+                    "focus_restored": True,
+                    "no_media_loaded": True,
+                    "dock_height": self.window.player_bar.height(),
+                    "dpr": self.window.devicePixelRatioF(),
+                }
+                self.window.listening.hide_queue()
+                editor = self.window._manual_queue_editor()
+                editor.clear(editor.snapshot().revision)
+                self.window.update_queue_label()
             metrics = browser_review_metrics(self.window, scene)
             if metrics is not None:
                 capture["browser_metrics"] = metrics

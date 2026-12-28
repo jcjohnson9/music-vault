@@ -717,13 +717,11 @@ def test_window_responsive_critical_controls_and_centered_player(
         "Import Folder", "New Playlist", "Add to Playlist",
         "Recently Added", "Downloaded", "Unavailable favorites",
     ]
-    # Administrative actions remain available, but do not crowd out listening.
-    for button, label in (
-        (window.import_btn, "Import Folder"),
-        (window.create_playlist_btn, "New Playlist"),
-        (window.add_playlist_btn, "Add to Playlist"),
-    ):
-        assert not button.isVisible()
+    # Import and playlist creation are available once, near their destinations.
+    assert window.import_btn.isVisible()
+    assert window.create_playlist_btn.isVisible()
+    assert not window.add_playlist_btn.isVisible()
+    for label in ("Import Folder", "New Playlist", "Add to Playlist"):
         action = window.library_overflow.action(label)
         assert action.isVisible()
         assert action.isEnabled()
@@ -734,8 +732,10 @@ def test_window_responsive_critical_controls_and_centered_player(
     assert not window.play_btn.icon().isNull()
     assert not window.prev_btn.icon().isNull()
     assert not window.next_btn.icon().isNull()
-    # Paths are no longer allocated as a hidden fifth column at all.
-    assert window.library_table.model().columnCount() == 4
+    # There is no private path column, even hidden.
+    headers = ("Title", "Artist", "Album", "Year", "Liked", "Duration")
+    model = window.library_table.model()
+    assert tuple(model.headerData(i, Qt.Horizontal) for i in range(model.columnCount())) == headers
 
 
 def test_window_interaction_polish_and_dpr_assets(isolated_ui_window, qapp):
@@ -843,7 +843,7 @@ def test_window_pages_empty_states_and_long_synthetic_names(
         if window.album_browser_model.rowCount():
             break
         QTest.qWait(10)
-    assert window.browser_title.text() == "Albums"
+    assert window.page_title.fullText() == "Albums"
     assert any(
         item.title == LONG_ALBUM for item in window.album_browser_model.items()
     )
@@ -856,7 +856,7 @@ def test_window_pages_empty_states_and_long_synthetic_names(
         if window.artist_browser_model.rowCount():
             break
         QTest.qWait(10)
-    assert window.browser_title.text() == "Artists"
+    assert window.page_title.fullText() == "Artists"
     assert any(
         item.title == LONG_ARTIST for item in window.artist_browser_model.items()
     )
@@ -1250,7 +1250,8 @@ def test_window_preserves_now_playing_selection_modes_queue_and_volume(
 
     window.manual_queue[:] = fixture.track_ids[2:4]
     window.update_queue_label()
-    assert window.queue_label.text() == "Q: 2"
+    assert window.queue_label.text() == "2"
+    assert window.queue_label is window.listening.queue_button
 
     assert window.autoplay_enabled is True
     assert window.shuffle_enabled is False

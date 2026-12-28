@@ -2,21 +2,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from html import escape
+from math import isfinite
 from pathlib import PurePosixPath, PureWindowsPath
 import unicodedata
 from typing import Iterable, Mapping
 
 from PySide6.QtCore import (
     QAbstractTableModel, QEvent, QItemSelection, QItemSelectionModel, QModelIndex,
-    QSize, QSortFilterProxyModel, QTimer, Qt, Signal,
+    QRect, QSortFilterProxyModel, QTimer, Qt, Signal,
 )
-from PySide6.QtGui import QColor, QFont, QIcon
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QHeaderView, QStyle, QStyledItemDelegate,
-    QStyleOptionViewItem, QTableView, QToolTip,
+    QMenu, QTableView, QToolTip,
 )
 
-from music_vault.ui.icons import render_icon_pixmap
+from music_vault.ui.row_paint import TrackHeader, duration_text, heart, sleeve, text
+from music_vault.ui.room_style import CURRENT, HOVER, INK, JADE, QUIET, SECONDARY, SELECTED
 from music_vault.ui.theme import COLORS
 from music_vault.ui.thumbnail_cache import ThumbnailCache
 
@@ -44,6 +46,7 @@ class TrackRow:
     year: str = ""
     cover_path: str | None = None
     cover_alternatives: tuple[str, ...] = ()
+    duration: int = 0
 
     @classmethod
     def from_record(cls, record: TrackRow | Mapping) -> TrackRow:
@@ -60,18 +63,23 @@ class TrackRow:
             path = str(value("path") or "")
             title = (PureWindowsPath(path) if "\\" in path else PurePosixPath(path)).stem
         cover = value("cover_path")
+        try:
+            duration = float(value("duration_seconds"))
+            duration = round(duration) if isfinite(duration) and 0 < duration < 10**7 else 0
+        except (TypeError, ValueError, OverflowError):
+            duration = 0
         return cls(
             int(record["id"]), str(title or "Untitled"),
             str(value("artist") or ""), str(value("album") or ""),
             str(value("year") or ""), str(cover) if cover else None,
-            tuple(value("cover_alternatives") or ()),
+            tuple(value("cover_alternatives") or ()), duration,
         )
 
 
 class TrackTableModel(QAbstractTableModel):
     """One immutable display row per track. Paths are not exposed as Qt roles."""
 
-    HEADERS = ("Title", "Artist", "Album", "Year")
+    HEADERS = ("Title", "Artist", "Album", "Year", "Liked", "Duration")
 
     def __init__(self, tracks: Iterable = (), parent=None) -> None:
         super().__init__(parent)
@@ -80,6 +88,7 @@ class TrackTableModel(QAbstractTableModel):
         self._search_text: list[str] = []
         self._sort_values: list[tuple[str, ...]] = []
         self._now_playing: int | None = None
+        self.favorites: set[int] = set()
         self.set_tracks(tracks)
 
     @staticmethod
@@ -103,9 +112,17 @@ class TrackTableModel(QAbstractTableModel):
         if role == NOW_PLAYING_ROLE:
             return track.id == self._now_playing
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            if index.column() == 4:
+                return "Liked" if track.id in self.favorites else "Not liked"
+            if index.column() == 5:
+                return duration_text(track.duration)
             return (track.title, track.artist, track.album, track.year)[index.column()]
         if role == Qt.ItemDataRole.AccessibleTextRole:
             label = ", ".join(value for value in (track.title, track.artist, track.album, track.year) if value)
+            if track.duration:
+                label += f", {duration_text(track.duration)}"
+            if index.column() == 4:
+                label += ", Unlike track" if track.id in self.favorites else ", Like track"
             return f"Now playing: {label}" if track.id == self._now_playing else label
         if track.id == self._now_playing:
             if role == Qt.ItemDataRole.ForegroundRole:
@@ -142,6 +159,16 @@ class TrackTableModel(QAbstractTableModel):
         self._search_text = ["\n".join(values) for values in sort_values]
         self.endResetModel()
 
+    def rows(self) -> tuple[TrackRow, ...]:
+        return tuple(self._tracks)
+
+    def set_favorites(self, ids: set[int]) -> None:
+        if ids == self.favorites:
+            return
+        self.favorites = ids
+        if self._tracks:
+            self.dataChanged.emit(self.index(0, 4), self.index(len(self._tracks) - 1, 4))
+
     def replace_track(self, record) -> bool:
         track = TrackRow.from_record(record)
         row = self.source_row_for_track_id(track.id)
@@ -150,7 +177,7 @@ class TrackTableModel(QAbstractTableModel):
         self._tracks[row] = track
         self._sort_values[row] = self._normalized_values(track)
         self._search_text[row] = "\n".join(self._sort_values[row])
-        self.dataChanged.emit(self.index(row, 0), self.index(row, 3))
+        self.dataChanged.emit(self.index(row, 0), self.index(row, len(self.HEADERS) - 1))
         return True
 
     def source_row_for_track_id(self, track_id: int) -> int | None:
@@ -167,7 +194,7 @@ class TrackTableModel(QAbstractTableModel):
         for changed in (previous, track_id):
             row = self.source_row_for_track_id(changed)
             if row is not None:
-                self.dataChanged.emit(self.index(row, 0), self.index(row, 3), [
+                self.dataChanged.emit(self.index(row, 0), self.index(row, len(self.HEADERS) - 1), [
                     NOW_PLAYING_ROLE, int(Qt.ItemDataRole.ForegroundRole),
                     int(Qt.ItemDataRole.FontRole), int(Qt.ItemDataRole.AccessibleTextRole),
                 ])
@@ -203,8 +230,15 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
         return all(token in text for token in self._tokens)
 
     def lessThan(self, left, right):  # noqa: N802
-        values = self.sourceModel()._sort_values
-        left_value, right_value = values[left.row()][left.column()], values[right.row()][right.column()]
+        model = self.sourceModel()
+        if left.column() == 5:
+            left_value, right_value = model._tracks[left.row()].duration, model._tracks[right.row()].duration
+        elif left.column() == 4:
+            left_value = model._tracks[left.row()].id in model.favorites
+            right_value = model._tracks[right.row()].id in model.favorites
+        else:
+            left_value = model._sort_values[left.row()][left.column()]
+            right_value = model._sort_values[right.row()][right.column()]
         if left_value != right_value:
             return left_value < right_value
         # Qt reverses the comparator for descending order. Equal labels retain
@@ -218,32 +252,90 @@ class TrackDelegate(QStyledItemDelegate):
     def __init__(self, view):
         super().__init__(view)
         self._view = view
-        self._placeholder = QIcon(render_icon_pixmap("albums", self.ART_SIZE, COLORS["text_muted"]))
 
     def paint(self, painter, option, index):
-        styled = QStyleOptionViewItem(option)
-        self.initStyleOption(styled, index)
-        if index.column() == 0:
-            thumbnail = self._view.thumbnail_for_track(index.data(TRACK_ID_ROLE))
-            styled.icon = QIcon(thumbnail) if thumbnail is not None else self._placeholder
-            styled.decorationSize = QSize(self.ART_SIZE, self.ART_SIZE)
-            styled.features |= QStyleOptionViewItem.ViewItemFeature.HasDecoration
-        style = styled.widget.style() if styled.widget is not None else self._view.style()
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, styled, painter, styled.widget)
+        view = self._view
+        track = view.track_model.track_for_id(index.data(TRACK_ID_ROLE))
+        if track is None:
+            return
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            rect, col = option.rect, index.column()
+            painter.setClipRect(rect, Qt.IntersectClip)
+            active = bool(index.data(NOW_PLAYING_ROLE))
+            hover = view.hot_row == index.row()
+            selected = bool(option.state & QStyle.State_Selected)
+            if active or hover or selected:
+                color = CURRENT if active else SELECTED if selected else HOVER
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(color))
+                band = QRect(0, rect.y() + 1, view.viewport().width() - 2, rect.height() - 2)
+                painter.drawRoundedRect(band, 8, 8)
+                if active and selected:
+                    painter.setBrush(Qt.NoBrush)
+                    painter.setPen(QPen(QColor("#558D78"), 1))
+                    painter.drawRoundedRect(band.adjusted(1, 1, -1, -1), 7, 7)
+            if option.state & QStyle.State_HasFocus:
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor(JADE), 1.5))
+                painter.drawRoundedRect(rect.adjusted(1, 2, -3, -3), 7, 7)
+            mid = rect.y() + rect.height() // 2
+            if col == 0:
+                if active:
+                    painter.setPen(QPen(QColor(JADE), 2.2, Qt.SolidLine, Qt.RoundCap))
+                    for i, length in enumerate((3, 6, 4, 2)):
+                        x = rect.x() + 13 + i * 4
+                        painter.drawLine(x, mid - length, x, mid + length)
+                else:
+                    text(painter, QRect(rect.x(), rect.y(), 38, rect.height()), str(index.row() + 1),
+                         12, color=QUIET, align=Qt.AlignCenter)
+                if view.show_sleeves:
+                    sleeve(painter, QRect(rect.x() + 42, mid - 20, 40, 40),
+                           view.thumbnail_for_track(track.id), view.devicePixelRatioF())
+                area = rect.adjusted(view.title_indent(), 0, -12, 0)
+                if view.stacked:
+                    area.setTop(mid - 21)
+                    area.setHeight(21)
+                    link = hover and view.hot_action == "artist"
+                    text(painter, area.translated(0, 20), track.artist or "Unknown Artist", 12,
+                         color=INK if link else SECONDARY, link=link)
+                text(painter, area, track.title, 14, strong=True, color=JADE if active else INK)
+            elif col == 4:
+                heart(painter, rect.center(), track.id in view.track_model.favorites)
+            elif col == 5:
+                text(painter, rect.adjusted(0, 0, -13, 0), duration_text(track.duration), align=Qt.AlignRight)
+            else:
+                link = hover and col in (1, 2) and view.hot_action == ("artist" if col == 1 else "album")
+                text(painter, rect.adjusted(0, 0, -12, 0), index.data() or "—",
+                     color=INK if link else SECONDARY, link=link)
+        finally:
+            painter.restore()
 
     def helpEvent(self, event, view, option, index):  # noqa: N802
-        text = index.data(Qt.ItemDataRole.ToolTipRole)
-        if text:
-            # Qt auto-detects rich text; escape imported metadata explicitly.
-            QToolTip.showText(event.globalPos(), f"<qt>{escape(str(text))}</qt>", view)
+        action = view.link_at(index, event.pos())
+        track = view.track_model.track_for_id(index.data(TRACK_ID_ROLE))
+        if track is None:
+            return False
+        if action == "like":
+            hint = "Unlike track" if track.id in view.track_model.favorites else "Like track"
+        elif action == "artist":
+            hint = f"Go to artist: {track.artist}"
+        elif action == "album":
+            hint = f"Go to album: {track.album}"
+        else:
+            hint = index.data(Qt.ToolTipRole)
+        if hint:
+            QToolTip.showText(event.globalPos(), f"<qt>{escape(str(hint))}</qt>", view)
             return True
-        return super().helpEvent(event, view, option, index)
+        return False
 
 
 class TrackTableView(QTableView):
     """Stable-ID table API with bounded, visible-only thumbnail work."""
 
     selected_tracks_changed = Signal()
+    row_action = Signal(object, str)
     ROW_HEIGHT = 54
 
     def __init__(self, parent=None, thumbnail_cache=None):
@@ -263,6 +355,13 @@ class TrackTableView(QTableView):
         self._visible_timer.timeout.connect(self._request_visible_artwork)
         self._cache.thumbnail_ready.connect(self._thumbnail_ready)
         self._cache.thumbnail_failed.connect(self._thumbnail_failed)
+        self.show_year = False
+        self.stacked = self.show_sleeves = True
+        self.album_detail = False
+        self.hot_row = -1
+        self.hot_action = self._pressed_link = None
+        self.setMouseTracking(True)
+        self.setHorizontalHeader(TrackHeader(self))
         self.setItemDelegate(TrackDelegate(self))
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -280,10 +379,12 @@ class TrackTableView(QTableView):
         self.verticalHeader().setDefaultSectionSize(self.ROW_HEIGHT)
         header = self.horizontalHeader()
         header.setStretchLastSection(False)
-        for column in range(3):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(3, 68)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setContextMenuPolicy(Qt.CustomContextMenu)
+        header.customContextMenuRequested.connect(self._column_menu)
+        header.setToolTip("Click a column to sort. Right-click for year and sort options.")
+        self._arrange_columns()
         header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         header.setSortIndicatorShown(False)
         header.setSectionsClickable(True)
@@ -294,7 +395,148 @@ class TrackTableView(QTableView):
                        self.proxy_model.rowsInserted, self.proxy_model.rowsRemoved):
             signal.connect(self._schedule_artwork)
 
+    def title_indent(self) -> int:
+        return 94 if self.show_sleeves else 42
+
+    def set_track_layout(self, *, album=False, show_sleeves=True) -> None:
+        self.album_detail = bool(album)
+        self.show_sleeves = bool(show_sleeves)
+        self._arrange_columns()
+        self.viewport().update()
+        self._schedule_artwork()
+
+    def _arrange_columns(self) -> None:
+        # Let the title absorb rounding and scrollbar width. Do not measure
+        # every cell or change the sort when a column is hidden.
+        width = self.viewport().width()
+        year = self.show_year and width >= 600
+        room = width - 108 - (65 if year else 0)
+        self.stacked = room < (490 if self.album_detail else 670)
+        show_album = not self.album_detail and room >= 408
+        artist_width = 0 if self.stacked else int(room * (0.39 if self.album_detail else 0.26))
+        album_width = int(room * (0.40 if self.stacked else 0.27)) if show_album else 0
+        header = self.horizontalHeader()
+        for idx, amount in enumerate((artist_width, album_width, 65 if year else 0, 43, 65), 1):
+            if self.isColumnHidden(idx) != (not amount):
+                self.setColumnHidden(idx, not amount)
+            if amount and header.sectionSize(idx) != amount:
+                header.resizeSection(idx, amount)
+        header.viewport().update()
+
+    def _column_menu(self, point):
+        menu = QMenu(self)
+        show = menu.addAction("Show year when there is room")
+        show.setCheckable(True)
+        show.setChecked(self.show_year)
+        menu.addSeparator()
+        choices = {}
+        for index, title in enumerate(self.track_model.HEADERS):
+            if index != 4:
+                choices[menu.addAction(f"Sort by {title.lower()}")] = index
+        restore = menu.addAction("Original order")
+        chosen = menu.exec(self.horizontalHeader().mapToGlobal(point))
+        if chosen == show:
+            self.show_year = show.isChecked()
+            self._arrange_columns()
+        elif chosen == restore:
+            self.clear_sort()
+        elif chosen in choices:
+            self._cycle_sort(choices[chosen])
+
+    def link_at(self, index, point):
+        if not index.isValid():
+            return None
+        col, rect = index.column(), self.visualRect(index)
+        if col == 4:
+            return "like"
+        track = self.track_model.track_for_id(index.data(TRACK_ID_ROLE))
+        if track is None or (col == 2 and not track.album) or (col in (0, 1) and not track.artist):
+            return None
+        offset = 0
+        if col == 0:
+            if not self.stacked or not rect.center().y() < point.y() <= rect.center().y() + 21:
+                return None
+            offset = self.title_indent()
+        elif col not in (1, 2):
+            return None
+        label = track.album if col == 2 else track.artist
+        font = self.font()
+        font.setPixelSize(12 if not col else 13)
+        length = QFontMetrics(font).horizontalAdvance(label)
+        if 0 <= point.x() - rect.x() - offset < min(length + 4, rect.width() - offset - 12):
+            return "album" if col == 2 else "artist"
+        return None
+
+    def _hover(self, row=-1, action=None):
+        if (self.hot_row, self.hot_action) != (row, action):
+            previous = self.hot_row
+            self.hot_row, self.hot_action = row, action
+            self.viewport().setCursor(Qt.PointingHandCursor if action else Qt.ArrowCursor)
+            for affected in (previous, row):
+                if 0 <= affected < self.visible_track_count():
+                    self.viewport().update(0, self.rowViewportPosition(affected),
+                                           self.viewport().width(), self.rowHeight(affected))
+
+    def mouseMoveEvent(self, event):  # noqa: N802
+        point = event.position().toPoint()
+        index = self.indexAt(point)
+        self._hover(index.row(), self.link_at(index, point))
+        if self._pressed_link is None:
+            super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802
+        self._hover()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):  # noqa: N802
+        self._pressed_link = None
+        if event.button() == Qt.LeftButton and not event.modifiers():
+            point = event.position().toPoint()
+            index = self.indexAt(point)
+            action = self.link_at(index, point)
+            if action:
+                self._pressed_link = index.data(TRACK_ID_ROLE), action
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):  # noqa: N802
+        if self._pressed_link is not None and event.button() == Qt.LeftButton:
+            pressed, self._pressed_link = self._pressed_link, None
+            point = event.position().toPoint()
+            index = self.indexAt(point)
+            if pressed == (index.data(TRACK_ID_ROLE), self.link_at(index, point)):
+                self.row_action.emit(*pressed)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802
+        point = event.position().toPoint()
+        if event.button() == Qt.LeftButton and self.link_at(self.indexAt(point), point):
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event):  # noqa: N802
+        index = self.currentIndex()
+        if index.isValid() and event.modifiers() == Qt.NoModifier:
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                if not event.isAutoRepeat():
+                    self.row_action.emit(index.data(TRACK_ID_ROLE), "like" if index.column() == 4 else "play")
+                event.accept()
+                return
+            if event.key() == Qt.Key_Menu:
+                self.customContextMenuRequested.emit(self.visualRect(index).center())
+                return
+        if index.isValid() and event.modifiers() == Qt.ShiftModifier and event.key() == Qt.Key_F10:
+            self.customContextMenuRequested.emit(self.visualRect(index).center())
+            return
+        super().keyPressEvent(event)
+
     def set_tracks(self, tracks: Iterable) -> None:
+        self._hover()
+        self._pressed_link = None
         selected, current = self.selected_track_ids(), self.current_track_id()
         self.track_model.set_tracks(tracks)
         self._thumbnail_bindings.clear()
@@ -364,7 +606,7 @@ class TrackTableView(QTableView):
         for track_id in track_ids:
             row = self.row_for_track_id(track_id)
             if row is not None:
-                selected.select(self.proxy_model.index(row, 0), self.proxy_model.index(row, 3))
+                selected.select(self.proxy_model.index(row, 0), self.proxy_model.index(row, self.proxy_model.columnCount() - 1))
         selection = self.selectionModel()
         selection.select(selected, QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows)
         row = self.row_for_track_id(current_track_id)
@@ -378,8 +620,8 @@ class TrackTableView(QTableView):
         return True
 
     def set_sort(self, column: int, order=Qt.SortOrder.AscendingOrder) -> None:
-        if not 0 <= column < 4:
-            raise ValueError("Track sort column must be between 0 and 3.")
+        if not 0 <= column < self.proxy_model.columnCount():
+            raise ValueError("Unknown track sort column.")
         self.proxy_model.sort(column, order)
         self.horizontalHeader().setSortIndicator(column, order)
         self.horizontalHeader().setSortIndicatorShown(True)
@@ -390,6 +632,8 @@ class TrackTableView(QTableView):
         self.horizontalHeader().setSortIndicatorShown(False)
 
     def _cycle_sort(self, column: int) -> None:
+        if column == 4:
+            return
         # Sorting remains opt-in: a third click restores the supplied playlist
         # order. Qt's built-in sorting would sort on view construction too.
         if self.proxy_model.sortColumn() != column:
@@ -414,7 +658,7 @@ class TrackTableView(QTableView):
         return [self.track_id_at(row) for row in range(max(0, first - 2), min(count, last + 3))]
 
     def _request_visible_artwork(self):
-        track_ids = self._near_visible_ids()
+        track_ids = self._near_visible_ids() if self.show_sleeves else []
         visible = set(track_ids)
         self._thumbnail_bindings = {key: value for key, value in self._thumbnail_bindings.items() if key in visible}
         generation = self._cache.generation
@@ -478,6 +722,7 @@ class TrackTableView(QTableView):
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
+        self._arrange_columns()
         self._schedule_artwork()
 
     def event(self, event):
@@ -488,6 +733,7 @@ class TrackTableView(QTableView):
 
     def scrollContentsBy(self, dx, dy):  # noqa: N802
         super().scrollContentsBy(dx, dy)
+        self._hover()
         self._schedule_artwork()
 
     def closeEvent(self, event):  # noqa: N802
