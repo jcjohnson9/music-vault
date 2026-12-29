@@ -29,7 +29,7 @@ acquisition = acquisition_readiness(verify_integrity=True)
 if not acquisition.ready:
     raise RuntimeError(f"Acquisition build preflight failed: {acquisition.error_code}")
 acquisition_datas = collect_data_files('yt_dlp_ejs', includes=['**/*.js'])
-for dependency in ACQUISITION_PINS:
+for dependency in (*ACQUISITION_PINS, 'cryptography', 'cffi', 'pycparser', 'segno'):
     # Distribution versions and license files remain inspectable when frozen.
     acquisition_datas += frozen_metadata(copy_metadata(dependency), Path(workpath))
 
@@ -111,7 +111,10 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # CFFI is used in ABI mode with prebuilt extensions only. Its optional
+    # compile-on-device shim would pull in the local setuptools installation
+    # and its vendored build stack (including machine-specific examples).
+    excludes=['cffi._shimmed_dist_utils', 'setuptools', 'pkg_resources', '_distutils_hack'],
     noarchive=False,
     optimize=0,
 )

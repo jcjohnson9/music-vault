@@ -38,3 +38,44 @@ jobs:
 
       - name: Check publication safety
         run: python -B tools/security/pre_public_commit_check.py
+
+  android:
+    name: Android offline and transfer
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.4.1"
+          cache-disabled: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Prepare the synthetic desktop sender
+        run: |
+          python -m pip install mutagen==1.47.0 cryptography==51.0.1 cffi==2.1.1 pycparser==3.12 segno==1.6.6
+          echo "MV_ANDROID_INTEROP=$(command -v python)" >> "$GITHUB_ENV"
+      - name: Test offline storage, screens and QR + TLS over loopback
+        working-directory: android
+        run: gradle --no-daemon testPreviewUnitTest lintPreview assemblePreview
+      - name: Check local APK signature (no upload or installation)
+        working-directory: android
+        run: |
+          apk=build/outputs/apk/preview/MusicVault-preview.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+          python - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          reports = list(Path("build/test-results/testPreviewUnitTest").glob("TEST-*.xml"))
+          suites = [ElementTree.parse(path).getroot() for path in reports]
+          assert all(int(s.get("skipped")) == 0 for s in suites)
+          assert any(s.get("name").endswith(".InteropTest") and int(s.get("tests")) >= 3 for s in suites)
+          PY

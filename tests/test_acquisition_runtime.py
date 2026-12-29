@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -287,6 +288,19 @@ def test_spec_collects_reviewed_runtime_solver_resources_and_license_metadata():
     assert "binaries=[(str(acquisition.runtime_path), 'acquisition')]" in source
     assert "collect_data_files('yt_dlp_ejs', includes=['**/*.js'])" in source
     assert "collect_submodules('yt_dlp_ejs')" in source
-    assert "for dependency in ACQUISITION_PINS:" in source
-    assert "copy_metadata(dependency)" in source
+    # The phone sender shares the metadata loop. Verify that it still
+    # includes the complete acquisition set and actually collects each one.
+    loops = [node for node in ast.parse(source).body if isinstance(node, ast.For)
+             and isinstance(node.iter, ast.Tuple) and any(
+                 isinstance(item, ast.Starred) and isinstance(item.value, ast.Name)
+                 and item.value.id == "ACQUISITION_PINS" for item in node.iter.elts
+             )]
+    assert len(loops) == 1
+    loop = loops[0]
+    assert {n.value for n in loop.iter.elts if isinstance(n, ast.Constant)} == {
+        "cryptography", "cffi", "pycparser", "segno",
+    }
+    assert any(isinstance(node, ast.AugAssign) and ast.unparse(node.target) == "acquisition_datas"
+               and ast.unparse(node.value) == "frozen_metadata(copy_metadata(dependency), Path(workpath))"
+               for node in loop.body)
     assert "upx_exclude=['deno.exe']" in source

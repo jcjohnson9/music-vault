@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">Music Vault</string>
+    <string name="copy_progress">%1$s of %2$s</string>
+    <color name="case_green">#061A16</color>
+    <style name="ListeningRoom" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:colorAccent">#65F6BA</item>
+        <item name="android:windowBackground">#101513</item>
+        <item name="android:navigationBarColor">#101513</item>
+        <item name="android:statusBarColor">#101513</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
+    </style>
+</resources>

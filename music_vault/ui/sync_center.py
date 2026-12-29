@@ -441,6 +441,7 @@ class SyncCenterWidget(QWidget):
     clear_activity_requested = Signal()
     clear_source_failures_requested = Signal(int)
     reveal_track_requested = Signal(int)
+    phone_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -575,6 +576,10 @@ class SyncCenterWidget(QWidget):
         heading.addWidget(self.sync_all_button)
         heading.addWidget(self.stop_button)
         footer = QHBoxLayout()
+        self.phone_button = self._button("Send to Android", "sync")
+        self.phone_button.setToolTip("Copy selected playlists to a phone over home Wi-Fi")
+        self.phone_button.clicked.connect(self.phone_requested)
+        footer.addWidget(self.phone_button)
         self.activity_button = self._button("Activity and totals", "history")
         self.activity_button.setCheckable(True)
         self.activity_button.toggled.connect(self.activity_panel.setVisible)
@@ -950,6 +955,7 @@ class SyncCenterWidget(QWidget):
             label = _friendly_status(normalized)
         self.progress.setFormat(label)
         self.stop_button.setEnabled(self._batch_active)
+        self.phone_button.setEnabled(not self._batch_active)
         self._update_actions()
         self.progress.setVisible(normalized != "idle")
         self.sync_selected_button.setVisible(not self._batch_active)

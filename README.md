@@ -56,6 +56,14 @@ is complete on the v1.1.0 development line and is not part of public v1.0.0.
 The [desktop candidate](docs/CANDIDATE.md) uses its own offline verification
 and license inventory. It does not replace the public 1.0.0 release.
 
+The [Android preview](docs/ANDROID.md) saves selected playlists over home
+Wi-Fi for offline listening. On Windows, open **Sync Center → Send to
+Android** (or `Ctrl+K` → Android). Choose local or downloaded source
+playlists, review, then show a private QR. On the phone choose **Sync from
+PC**, scan and **Save offline**. Repeat to refresh just those playlists.
+No account, cloud sync or background server. The preview is separate from
+the published v1.0.0 release.
+
 The approved V1.1 desktop milestone starts with a supported, explicitly bundled
 acquisition stack and truthful stage-specific failure reporting. See
 [acquisition capability and disposable verification](docs/ACQUISITION.md).
@@ -464,16 +472,16 @@ proposing a change.
 ## Product boundaries and roadmap
 
 Music Vault is a standalone application. Neutral Prime interoperability is only
-a possible external future option. Android, an installer/updater, an editable
-queue panel, and personal radio are not V1 requirements. Batch 9 Party Mode,
+a possible external future option. An installer/updater and personal radio
+are not V1 requirements. Batch 9 Party Mode,
 Batch 9.1 motion/lyrics refinement, Batch 10
 Multiple Source Playlists, Batch 10.1 Discogs-first metadata intelligence,
 Batch 10.2 timestamp preservation, Batch 10.3 canonical media browsing, Batch
 10.4 migration-startup quiescence, and Batch 10.5 metadata acceptance and
 artist-identity correction, plus Batch 10.6 dual-orientation metadata
 acceptance and Batch 11 Best Original audio quality, are complete on the v1.1.0
-development line. Batch 12 — Selective Library and Playlist Mobile Export is
-next. Remaining metadata-polish items are deferred and are not Batch 11
+development line. The Android preview focuses on selected playlists rather
+than a whole-library export. Remaining metadata-polish items are not Batch 11
 blockers. See the [roadmap](docs/ROADMAP.md).
 
 ## Licensing

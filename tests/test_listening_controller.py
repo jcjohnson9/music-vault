@@ -94,6 +94,25 @@ def test_search_index_is_local_cached_and_invalidated_by_database_changes(isolat
     assert window.sync_worker is None
 
 
+def test_send_to_android_from_search_and_sync_only_opens_chooser(isolated_ui_window, monkeypatch):
+    from music_vault.ui.phone_transfer import TransferDialog
+
+    window = isolated_ui_window.window
+    shown = []
+    monkeypatch.setattr(TransferDialog, "exec", lambda dialog: shown.append(dialog.action.isEnabled()))
+    ids = isolated_ui_window.track_ids[:2]
+    window.manual_queue[:] = ids
+    hits = window.listening.search_index().search("Android")
+    action = next(entity for entity in hits if entity.key == "android")
+    window.listening.search_action("invoke_action", action, ())
+    window.listening.navigate(Route("sync", label="Sync Center"))
+    window.sync_center.phone_button.click()
+    assert shown == [False, False]
+    assert window.sync_worker is None
+    assert window.manual_queue == list(ids)
+    assert not (isolated_ui_window.root / "data/android_library_id.txt").exists()
+
+
 def test_admin_navigation_does_not_destroy_library_context(isolated_ui_window):
     window = isolated_ui_window.window
     playlist = window.db.list_playlists()[0]

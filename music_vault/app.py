@@ -1576,6 +1576,7 @@ class MusicVaultWindow(QMainWindow):
 
         self.sync_center = SyncCenterWidget(page)
         self.sync_center.reveal_track_requested.connect(self.show_track_in_folder)
+        self.sync_center.phone_requested.connect(self.send_to_android)
         self.sync_center_controller = SyncCenterController(
             self.sync_center,
             self.sync_source_service,
@@ -1635,6 +1636,22 @@ class MusicVaultWindow(QMainWindow):
         self._refresh_health_display()
 
         return page
+
+    def send_to_android(self) -> None:
+        controller = self.sync_center_controller
+        if ((self.sync_worker is not None and self.sync_worker.isRunning())
+                or (controller is not None and controller._batch_running())
+                or self.library_scan_active()):
+            self.statusBar().showMessage("Finish the sync or scan before sending playlists.", 5000)
+            return
+        from music_vault.ui.phone_transfer import TransferDialog
+
+        dialog = TransferDialog(self.db, self._current_runtime_policy(), self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.revoke()
+            dialog.deleteLater()
 
     def saved_source_download_folder(self, source) -> str | None:
         try:

@@ -27,7 +27,7 @@ anything, tag a revision, upload files, sign a binary or approve distribution.
 .\.venv\Scripts\python.exe -B -m tools.release.candidate --sources <reviewed-cache> --cargo-about <private-report.json> --crate-cache <crate-cache>
 ```
 
-Use Python 3.11.9 and `requirements-release.txt`. Provide the exact 25 new
+Use Python 3.11.9 and `requirements-release.txt`. Provide the exact 31 new
 source archives in `tools/release/candidate_1_1.json`; the other 13 come from
 the existing ignored v1.0.0 source cache. The source ZIP includes the exact
 Git snapshot and the archives checked against their pinned digests and
@@ -39,12 +39,23 @@ not claimed to be byte-identical.
 Use cargo-about 0.9.3 offline with Deno's locked Windows MSVC runtime graph,
 excluding build and development dependencies. Never include its raw report:
 it contains local paths. Only the reviewed package/version/license projection
-and upstream notices are accepted. All 785 registry sources are checked
+and upstream notices are accepted. All 785 Deno registry sources are checked
 against Deno's Cargo.lock; workspace sources are in the Deno tarball. The
 inventory is a notice superset, not a claim that every optional code path
 is linked. The EJS parser and generator sources match its npm lockfile.
 The V8 revision follows rusty_v8 158.0.0. Changing a dependency requires
 reviewing its sources and terms, rather than just updating an expected hash.
+
+The Windows sender uses Segno for local QR rendering and cryptography for
+ephemeral X.509 certificates. Include the latter's 33 locked registry sources
+in the same crate cache. Their own checksums, manifests and notices are
+checked separately from Deno's. The candidate also includes the matching
+OpenSSL 4.1.1 source for that Windows wheel, distinct from CPython's SSL,
+and cffi's bundled x86/x64 libffi notices. The Apache-2.0 OpenSSL runtime
+hook is from pyinstaller-hooks-contrib 2026.6. The optional C compiler shim
+and setuptools are not part of this executable. The Android application source
+is part of the Git snapshot, but **no APK**, keystore, pairing material,
+phone library or public Android distribution is included in this rehearsal.
 
 The candidate checks executable resources, all native mappings, vendor files,
 the base Python archive, the packaged application modules and the bootloader

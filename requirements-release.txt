@@ -24,6 +24,10 @@ winrt-Windows.Media==3.2.1
 winrt-Windows.Media.Interop==3.2.1
 winrt-Windows.Storage.Streams==3.2.1
 typing_extensions==4.16.0
+cryptography==51.0.1
+cffi==2.1.1
+pycparser==3.12
+segno==1.6.6
 
 # Release build and verification tooling
 pyinstaller==6.21.0

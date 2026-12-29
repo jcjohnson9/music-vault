@@ -17,6 +17,7 @@ after the live database reaches schema 8.
 | `.\tools\dev\verify.ps1` | Parse/import active source and validate required project resources. |
 | `.\tools\dev\run_source.ps1` | Run the checked-out development source. |
 | `.\tools\dev\build_exe.ps1` | Rebuild the official one-folder development EXE. |
+| `.\tools\dev\build_android.ps1` | Test and build the local [Android preview](../../docs/ANDROID.md) with JDK 17, Gradle 9.4.1 and SDK 37. No device access. |
 | `.\tools\dev\run_batch11_quality_e2e.ps1` | Run the isolated packaged Batch 11 quality scenario; add `-RunLiveMigration -AcknowledgeLiveLibrary batch11-live-schema7-to-8` only for the explicitly authorized controlled live gate. |
 | `.\tools\dev\capture_ui_review.ps1` | Run the explicitly gated synthetic application review matrix. |
 | `.\tools\dev\run_batch10_1_review.ps1 --offscreen` | Capture the bounded ten-state Discogs metadata-intelligence review with in-memory synthetic data and networking blocked. |

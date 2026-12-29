@@ -33,6 +33,20 @@ release_artifacts/
 *.tgz
 *.rar
 
+# Android local build, signing and device output
+.gradle/
+.kotlin/
+android/.idea/
+android/local.properties
+android/captures/
+android/.cxx/
+*.apk
+*.apks
+*.aab
+*.jks
+*.keystore
+*.idsig
+
 # Runtime and private data
 data/*
 !data/.gitkeep
