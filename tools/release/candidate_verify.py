@@ -22,23 +22,42 @@ from .verify_portable_release import _pe_version
 
 # Normalized file records: all vendor binaries, translations, licenses, wheel
 # headers, EJS and CA bundle. A dependency change requires a new review.
-VENDOR_PAYLOAD = "fa89b53a468bb5a9ba114261b86c60cb71c266660ddd2c1159380eaab55104f0"
+VENDOR_PAYLOAD = "48303df78c89da87f88429da745044593356840a62be106ef3cf68c390aa1796"
 PYTHON_FILES = "f73c19705e7702a5432bbe5d7047bef5da3b65031462599a542ae3c6fc0e11e0"
 PYZ_PACKAGES = {
     "Cryptodome", "PySide6", "_pyi_rth_utils", "brotli", "certifi", "charset_normalizer",
+    "cffi", "cryptography", "pycparser", "segno",
     "idna", "music_vault", "musicbrainzngs", "mutagen", "requests", "shiboken6", "tools",
     "typing_extensions", "urllib3", "websockets", "winrt", "yt_dlp", "yt_dlp_ejs",
 }
 VENDOR_SIGNALS = "76bc10e33cd95bfb19f843983c9f51915f31b81b6a64ca53449246382b5dab67"
 
 
-def _vendor_runner_paths(path: Path) -> bool:
-    if sha256_file(path) != DENO_WINDOWS_SHA256:
+# Exact upstream build-machine records, not username or extension exclusions.
+# The Rust module is extracted unchanged from the PyPI wheel documented in
+# docs/CANDIDATE.md. A vendor update requires a fresh review.
+CRYPTO_RUST = "_internal/cryptography/hazmat/bindings/_rust.pyd"
+CRYPTO_RUST_SHA256 = "2ae1a27cbab160132751b03aea62b83a397ba1c050e17e786204c1061dc3468b"
+
+
+def _vendor_runner_paths(path: Path, relative: str) -> bool:
+    prefix = b"C:" + b"\\Users\\"
+    runner = prefix + b"runneradmin"
+    if relative == DENO:
+        pinned = DENO_WINDOWS_SHA256
+        expected = {runner: 2658, prefix + b"RUNNER~1": 113}
+    elif relative == CRYPTO_RUST:
+        pinned = CRYPTO_RUST_SHA256
+        expected = {runner: 170}
+    else:
         return False
     data = path.read_bytes()
-    prefix = b"C:" + b"\\Users\\"
+    if sha256_bytes(data) != pinned:
+        return False
+    if relative == CRYPTO_RUST and data.count(runner + b"\\.cargo\\") != 170:
+        return False
     matches = Counter(m[0] for rule in PERSONAL_PATH_PATTERNS for m in rule.finditer(data))
-    return matches == {prefix + b"runneradmin": 2658, prefix + b"RUNNER~1": 113}
+    return matches == expected
 
 
 def scan_package(root: Path) -> None:
@@ -48,8 +67,7 @@ def scan_package(root: Path) -> None:
         if violation_for_path(relative):
             raise ReleaseError("Forbidden path in internal package.")
         problems = scan_sensitive_bytes(file)
-        if (relative == DENO and problems == ["personal absolute path"]
-                and _vendor_runner_paths(file)):
+        if problems == ["personal absolute path"] and _vendor_runner_paths(file, relative):
             continue
         if problems:
             raise ReleaseError("Internal package sensitive-data scan failed: " + problems[0])
@@ -78,14 +96,49 @@ def _upstream_modules(pyz, sdist: Path) -> set[str]:
     return matched
 
 
-def check_embedded(exe: Path, source: Path, sdist: Path) -> dict:
+def _phone_modules(archive, pyz, pins: dict, archives: Path) -> dict[str, int]:
+    """New dependency code must match its sources, including the runtime hook.
+
+    This grants no scanner exceptions. Optional compiler modules must stay out.
+    """
+    counts = {"cryptography": 55, "cffi": 15, "pycparser": 5, "segno": 5}
+    hook = "PyInstaller OpenSSL runtime hook"
+    for package in [*counts, hook]:
+        pin = pins[package]
+        file = archives / pin["filename"]
+        if sha256_file(file) != pin["sha256"]:
+            raise ReleaseError("Unverified phone dependency source.")
+        if package == hook:
+            module = "pyi_rth_cryptography_openssl"
+            path = pin["top_level"] + "/_pyinstaller_hooks_contrib/rthooks/" + module + ".py"
+            with tarfile.open(file, "r:gz") as upstream:
+                _compare(marshal.loads(archive.extract(module)), upstream.extractfile(path).read())
+            continue
+        expected = {n for n in pyz.toc if n.split(".")[0] == package}
+        if len(expected) != counts[package]:
+            raise ReleaseError("Changed phone dependency module count.")
+        with tarfile.open(file, "r|gz") as upstream:
+            for member in upstream:
+                if not member.isfile() or not member.name.endswith(".py"):
+                    continue
+                name = member.name.partition("/")[2].removeprefix("src/")[:-3]
+                name = name.replace("/", ".").removesuffix(".__init__")
+                if name in expected:
+                    _compare(pyz.extract(name), upstream.extractfile(member).read())
+                    expected.remove(name)
+        if expected:
+            raise ReleaseError("Missing phone dependency source module.")
+    return {**counts, hook: 1}
+
+
+def check_embedded(exe: Path, source: Path, sdist: Path, pins: dict, archives: Path) -> dict:
     from PyInstaller.archive.readers import CArchiveReader
 
     archive = CArchiveReader(str(exe))
     boot = {
         "struct", "pyimod01_archive", "pyimod02_importers", "pyimod03_ctypes", "pyimod04_pywin32",
         "pyiboot01_bootstrap", "pyi_rth_inspect", "pyi_rth_pkgutil", "pyi_rth_multiprocessing",
-        "pyi_rth_pyside6", "run", "PYZ.pyz",
+        "pyi_rth_pyside6", "pyi_rth_cryptography_openssl", "run", "PYZ.pyz",
     }
     if set(archive.toc) != boot:
         raise ReleaseError("Unexpected executable payload.")
@@ -98,6 +151,7 @@ def check_embedded(exe: Path, source: Path, sdist: Path) -> dict:
     if roots != PYZ_PACKAGES:
         raise ReleaseError("Unreviewed embedded Python package set.")
     matched = _upstream_modules(pyz, sdist)
+    phone = _phone_modules(archive, pyz, pins, archives)
     checked = []
     signals = []
     for name in sorted(pyz.toc):
@@ -121,7 +175,7 @@ def check_embedded(exe: Path, source: Path, sdist: Path) -> dict:
     return {
         "python_modules": len(pyz.toc), "python_packages": sorted(roots),
         "upstream_modules_checked": len(matched), "vendor_only_signals": len(signals),
-        "application_modules_checked": checked,
+        "application_modules_checked": checked, "phone_dependency_modules_checked": phone,
     }
 
 
@@ -154,12 +208,12 @@ def verify_payload(root: Path, source: Path, inventory: dict, pins: dict, archiv
     if _pe_version(exe)[:2] != ("1.1.0.0", "1.1.0.0"):
         raise ReleaseError("Stale official EXE version.")
     owners = native_map(inventory, files)
-    if len(owners) != 137:
+    if len(owners) != 139:
         raise ReleaseError("Native coverage changed.")
     sdist = archives / pins["yt-dlp"]["filename"]
     if sha256_file(sdist) != pins["yt-dlp"]["sha256"]:
         raise ReleaseError("Unverified extractor source.")
     return {
         "executable_sha256": sha256_file(exe), "vendor_hash": VENDOR_PAYLOAD,
-        "native_owners": owners, **check_embedded(exe, source, sdist),
+        "native_owners": owners, **check_embedded(exe, source, sdist, pins, archives),
     }

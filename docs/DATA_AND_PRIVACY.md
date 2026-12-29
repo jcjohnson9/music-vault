@@ -15,6 +15,7 @@ Depending on which features are used, local runtime data can include:
   source-run history, synchronization archive history, and structured
   failed-item records;
 - downloaded audio and other media;
+- a random library namespace in `data/android_library_id.txt` after preparing an Android transfer;
 - extracted or downloaded cover and artist artwork;
 - manually imported or provider-cached lyrics and negative-cache records;
 - field-level metadata provenance, source observations, confidence, locks, and
@@ -24,6 +25,15 @@ Depending on which features are used, local runtime data can include:
   gap-only Discogs artwork;
 - metadata-remediation reports; and
 - local backups.
+
+**[Android preview](ANDROID.md):** sending a selection is a separate,
+explicit operation. Sharing starts only when you show the temporary QR.
+Anyone who sees it can pair first, so keep the code private. Local copies
+include the original audio (including any embedded information), selected
+display metadata, order and eligible covers. The phone uses private,
+no-backup storage. It does not receive desktop credentials, sync logs,
+the library database or configuration. Removing a phone playlist cannot
+remove PC tracks. Offline playback doesn't need a network connection.
 
 When a portable user selects a different data directory, Music Vault stores a
 small per-executable location pointer under

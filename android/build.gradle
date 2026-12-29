@@ -1,0 +1,58 @@
+plugins { id 'com.android.application' version '9.2.1' }
+android {
+    namespace = 'com.jcjohnson9.musicvault'
+    compileSdk = 37
+    buildToolsVersion = '36.0.0'
+    defaultConfig {
+        applicationId = 'com.jcjohnson9.musicvault'
+        minSdk = 26
+        targetSdk = 37
+        versionCode = 1
+        versionName = "1.1-preview"
+    }
+    buildTypes {
+        // Separate install, no debugger or shared data with a future stable
+        // app. The local development key is not a distribution signature.
+        preview {
+            applicationIdSuffix = '.preview'
+            debuggable = false
+            minifyEnabled = false
+            signingConfig = signingConfigs.debug
+            matchingFallbacks = ['release']
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+            // Optional private preview captures. Never publish or check these in.
+            outputs.upToDateWhen {
+                !System.getenv('MV_ANDROID_REVIEW') && !System.getenv('MV_ANDROID_INTEROP')
+            }
+            maxHeapSize = "1536m"
+        }
+    }
+}
+androidComponents {
+    // AGP defaults to debug unit tests. Exercise the exact preview ID,
+    // service declarations, resources and application flags as well.
+    beforeVariants(selector().withBuildType("preview")) { variant ->
+        variant.hostTests.get(com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE).enable = true
+    }
+}
+dependencies {
+    implementation 'androidx.activity:activity:1.13.1'
+    implementation 'androidx.recyclerview:recyclerview:1.4.0'
+    implementation 'androidx.media3:media3-exoplayer:1.11.2'
+    implementation 'androidx.media3:media3-session:1.11.2'
+    implementation 'androidx.camera:camera-camera2:1.7.0'
+    implementation 'androidx.camera:camera-lifecycle:1.7.0'
+    implementation 'androidx.camera:camera-view:1.7.0'
+    implementation 'com.google.zxing:core:3.6.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.16.1'
+}

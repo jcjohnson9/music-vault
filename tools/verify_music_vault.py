@@ -17,6 +17,10 @@ REQUIRED_FILES = (
     "music_vault/core/acquisition_runtime.py",
     "music_vault/core/acquisition_diagnostics.py",
     "music_vault/core/transport_actions.py",
+    "music_vault/phone/manifest.py",
+    "music_vault/phone/transport.py",
+    "music_vault/phone/selection.py",
+    "music_vault/ui/phone_transfer.py",
     "music_vault/core/listening_schema.py",
     "music_vault/core/listening_store.py",
     "music_vault/core/listening_history.py",
@@ -155,6 +159,9 @@ def main() -> int:
     from music_vault.ui.party_mode import PartyModeWindow, normalize_party_mode_settings
     from music_vault.ui.party_palette import PaletteExtractor
     from music_vault.ui.party_visuals import PartyCanvas
+    from music_vault.phone.transport import Session
+    from music_vault.ui.phone_transfer import TransferDialog
+    from segno import make_qr
     from music_vault.version import APP_VERSION, RELEASE_CHANNEL
     import music_vault.app as app
 
@@ -171,6 +178,9 @@ def main() -> int:
         for value in (
             discover_ffmpeg,
             create_or_update_desktop_shortcut,
+            Session,
+            TransferDialog,
+            make_qr,
             FirstRunWizard,
             inspect_runtime_evidence,
         )

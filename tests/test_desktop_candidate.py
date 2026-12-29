@@ -21,8 +21,8 @@ def test_desktop_overlay_is_complete_and_has_no_release_authority():
     base = load_license_inventory()
     changes, rows = inventory.reviewed_sources()
     current = inventory.candidate_inventory()
-    assert len(rows) == 38
-    assert len(current["components"]) == 92
+    assert len(rows) == 44
+    assert len(current["components"]) == 98
     assert changes["public_distribution_approved"] is current["public_distribution_approved"] is False
     components = {item["component"]: item for item in current["components"]}
     assert components[inventory.FFMPEG]["version"] == "9.0.2"
@@ -33,7 +33,13 @@ def test_desktop_overlay_is_complete_and_has_no_release_authority():
     assert components["XSVG arc-handling code in Qt GUI"]["embedded_in_artifacts"] == [
         "_internal/PySide6/Qt6Gui.dll",
     ]
-    assert sum(map(len, changes["additional_native_paths"].values())) == 52
+    assert sum(map(len, changes["additional_native_paths"].values())) == 54
+    assert components["OpenSSL for cryptography"]["version"] == "4.1.1"
+    assert components["OpenSSL for cryptography"]["embedded_in_artifacts"] == components["cryptography"]["artifact_patterns"]
+    assert components["segno"]["version"] == "1.6.6"
+    assert components["PyInstaller OpenSSL runtime hook"]["license_identifier"] == "Apache-2.0"
+    assert {"cffi", "cryptography", "pycparser", "segno"} <= verify.PYZ_PACKAGES
+    assert {"pkg_resources", "setuptools", "_distutils_hack"}.isdisjoint(verify.PYZ_PACKAGES)
     assert all(c["license_identifier"] and c["license_source"] for c in components.values())
     assert "6.11.1" not in json.dumps(current)
     assert "7.1.3" not in json.dumps(current)
@@ -112,6 +118,44 @@ def test_vendor_filename_does_not_grant_a_path_exception(tmp_path):
         verify.scan_package(tmp_path)
 
 
+def test_crypto_runner_evidence_is_pinned_to_exact_bytes_and_location(tmp_path, monkeypatch):
+    path = tmp_path / verify.CRYPTO_RUST
+    path.parent.mkdir(parents=True)
+    prefix = b"C:" + b"\\Users\\"
+    record = prefix + b"runneradmin\\.cargo\\registry\\"
+    data = b"MZ" + record * 170
+    path.write_bytes(data)
+    with pytest.raises(ReleaseError, match="sensitive"):
+        verify.scan_package(tmp_path)
+    monkeypatch.setattr(verify, "CRYPTO_RUST_SHA256", sha256_file(path))
+    verify.scan_package(tmp_path)
+    path.write_bytes(data + b"changed")
+    with pytest.raises(ReleaseError, match="sensitive"):
+        verify.scan_package(tmp_path)
+    path.write_bytes(data)
+    path.rename(path.with_name("different.pyd"))
+    with pytest.raises(ReleaseError, match="sensitive"):
+        verify.scan_package(tmp_path)
+
+
+@pytest.mark.parametrize("change", ["count", "directory", "extra-profile", "other-finding"])
+def test_unexpected_runner_or_secret_signal_fails_even_with_matching_digest(tmp_path, monkeypatch, change):
+    path = tmp_path / verify.CRYPTO_RUST
+    path.parent.mkdir(parents=True)
+    prefix = b"C:" + b"\\Users\\"
+    record = prefix + b"runneradmin\\.cargo\\registry\\"
+    data = b"MZ" + record * 170
+    path.write_bytes({
+        "count": data + record,
+        "directory": data.replace(b".cargo", b"desktop", 1),
+        "extra-profile": data + prefix + b"unexpected\\path",
+        "other-finding": data + b"Bearer " + b"x" * 32,
+    }[change])
+    monkeypatch.setattr(verify, "CRYPTO_RUST_SHA256", sha256_file(path))
+    with pytest.raises(ReleaseError, match="sensitive"):
+        verify.scan_package(tmp_path)
+
+
 def test_only_svg_line_endings_can_differ_in_exported_artwork(tmp_path):
     original = tmp_path / "original"
     original.write_bytes(b"icon\r\n")
@@ -121,6 +165,14 @@ def test_only_svg_line_endings_can_differ_in_exported_artwork(tmp_path):
         assert verify._same_artwork(copy, original) is (ext == "svg")
         copy.write_bytes(b"modified\r\n")
         assert not verify._same_artwork(copy, original)
+
+
+def test_phone_dependency_source_mismatch_stops_before_import(tmp_path):
+    archive = tmp_path / "source.tar.gz"
+    archive.write_bytes(b"not the pinned archive")
+    pins = {"cryptography": {"filename": archive.name, "sha256": "0" * 64}}
+    with pytest.raises(ReleaseError, match="Unverified phone dependency"):
+        verify._phone_modules(None, None, pins, tmp_path)
 
 
 def test_candidate_rejects_stale_module_and_dirty_tree(monkeypatch):

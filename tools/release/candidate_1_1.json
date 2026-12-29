@@ -3,6 +3,12 @@
   "application_version": "1.1.0",
   "public_distribution_approved": false,
   "additional_native_paths": {
+    "cryptography": [
+      "_internal/cryptography/hazmat/bindings/_rust.pyd"
+    ],
+    "cffi": [
+      "_internal/_cffi_backend.cp311-win_amd64.pyd"
+    ],
     "brotli": [
       "_internal/_brotli.cp311-win_amd64.pyd"
     ],
@@ -938,6 +944,131 @@
       "required_paths": [
         "package/package.json",
         "package/LICENSE.md"
+      ]
+    },
+    {
+      "component": "cryptography",
+      "filename": "cryptography-51.0.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/e5/a7/3c9b78fd33e9c264b88fb9233dba784eb3516c892386b404f93e4cb5c68b/cryptography-51.0.1.tar.gz",
+      "sha256": "1f763c5bcb70bd3edcf94ba085ea576de3e1f8ca77703b7c06838a67762d7483",
+      "size_bytes": 909613,
+      "top_level": "cryptography-51.0.1",
+      "version_checks": [
+        {
+          "path": "cryptography-51.0.1/PKG-INFO",
+          "contains": [
+            "Version: 51.0.1"
+          ]
+        }
+      ],
+      "required_paths": [
+        "cryptography-51.0.1/PKG-INFO"
+      ]
+    },
+    {
+      "component": "cffi",
+      "filename": "cffi-2.1.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/9e/ef/008a1939e372c06329a3fce4279c02f328488f3526744906eeec3da7ad5f/cffi-2.1.1.tar.gz",
+      "sha256": "dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be",
+      "size_bytes": 530807,
+      "top_level": "cffi-2.1.1",
+      "version_checks": [
+        {
+          "path": "cffi-2.1.1/PKG-INFO",
+          "contains": [
+            "Version: 2.1.1"
+          ]
+        }
+      ],
+      "required_paths": [
+        "cffi-2.1.1/PKG-INFO"
+      ]
+    },
+    {
+      "component": "pycparser",
+      "filename": "pycparser-3.12.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/cb/27/eeb9f307bf07060f3d9f9aa0fb8c15b01bdfded0a941e4b2719c7f94cacd/pycparser-3.12.tar.gz",
+      "sha256": "f03387877eab82ce01bbdfd0ba7252ee55a90b1c708d5129e2ce915475cf1db6",
+      "size_bytes": 158785,
+      "top_level": "pycparser-3.12",
+      "version_checks": [
+        {
+          "path": "pycparser-3.12/PKG-INFO",
+          "contains": [
+            "Version: 3.12"
+          ]
+        }
+      ],
+      "required_paths": [
+        "pycparser-3.12/PKG-INFO"
+      ]
+    },
+    {
+      "component": "segno",
+      "filename": "segno-1.6.6.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/1c/2e/b396f750c53f570055bf5a9fc1ace09bed2dff013c73b7afec5702a581ba/segno-1.6.6.tar.gz",
+      "sha256": "e60933afc4b52137d323a4434c8340e0ce1e58cec71439e46680d4db188f11b3",
+      "size_bytes": 1628586,
+      "top_level": "segno-1.6.6",
+      "version_checks": [
+        {
+          "path": "segno-1.6.6/PKG-INFO",
+          "contains": [
+            "Version: 1.6.6"
+          ]
+        }
+      ],
+      "required_paths": [
+        "segno-1.6.6/PKG-INFO"
+      ]
+    },
+    {
+      "component": "PyInstaller OpenSSL runtime hook",
+      "filename": "pyinstaller_hooks_contrib-2026.6.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/94/5b/c9fe0db5e83ee1c39b2258fa21d23b15e1a60786b6c5990ee5074ead8bb6/pyinstaller_hooks_contrib-2026.6.tar.gz",
+      "sha256": "bef5002c32f4f50bd55b005da12cff64eca8783e7eaf86a06a62410164bab725",
+      "size_bytes": 173354,
+      "top_level": "pyinstaller_hooks_contrib-2026.6",
+      "version_checks": [
+        {
+          "path": "pyinstaller_hooks_contrib-2026.6/PKG-INFO",
+          "contains": [
+            "Version: 2026.6"
+          ]
+        },
+        {
+          "path": "pyinstaller_hooks_contrib-2026.6/_pyinstaller_hooks_contrib/rthooks/pyi_rth_cryptography_openssl.py",
+          "contains": [
+            "SPDX-License-Identifier: Apache-2.0"
+          ]
+        }
+      ],
+      "required_paths": [
+        "pyinstaller_hooks_contrib-2026.6/LICENSE",
+        "pyinstaller_hooks_contrib-2026.6/PKG-INFO",
+        "pyinstaller_hooks_contrib-2026.6/_pyinstaller_hooks_contrib/rthooks/pyi_rth_cryptography_openssl.py"
+      ]
+    },
+    {
+      "component": "OpenSSL for cryptography",
+      "filename": "openssl-4.1.1.tar.gz",
+      "url": "https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz",
+      "sha256": "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62",
+      "size_bytes": 55863916,
+      "top_level": "openssl-4.1.1",
+      "version_checks": [
+        {
+          "path": "openssl-4.1.1/VERSION.dat",
+          "contains": [
+            "MAJOR=4",
+            "MINOR=1",
+            "PATCH=1"
+          ]
+        }
+      ],
+      "required_paths": [
+        "openssl-4.1.1/VERSION.dat",
+        "openssl-4.1.1/LICENSE.txt"
       ]
     }
   ]

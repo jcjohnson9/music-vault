@@ -107,6 +107,7 @@ def load_search_catalog(db_path: Path, cancelled: Event) -> SearchCatalog:
             )
         for key, label in _ACTIONS:
             yield SearchEntity("action", key, label, "Playback action")
+        yield SearchEntity("action", "android", "Send to Android", "Phone sync · offline playlists")
 
     def active_entities():
         # Closing the dialog can also stop CPU work after SQLite has closed.

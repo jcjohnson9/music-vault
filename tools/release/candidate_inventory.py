@@ -15,7 +15,7 @@ from .release_common import (
 BASE = PROJECT_ROOT / RELEASE_LICENSE_INVENTORY_PATH
 OVERLAY = Path(__file__).with_name("candidate_1_1.json")
 BASE_SHA256 = "c2194a847841bfb9f2cc7e004b9deb4c5f9441065c79cde9d18a651d97e4e08f"
-OVERLAY_SHA256 = "da253b2ec3a5ed8e3b51f4bb0983f4f2d29db9f69bb09e45d0a685bb715c9eba"
+OVERLAY_SHA256 = "0df39278aed7f6a022f0c5d68c52466d93171cc4b74adc57717ffc533851ae7a"
 QTDIR = "licenses/qt-attrib/"
 QT_INDEX = QTDIR + "INDEX.md"
 QT_LIBS = "Qt libraries and plugins"
@@ -40,7 +40,7 @@ def reviewed_sources() -> tuple[dict, list[dict]]:
     rows.extend(_source_rows(OVERLAY))
     if (changes.get("public_distribution_approved") is not False
             or changes.get("application_version") != "1.1.0"
-            or len(rows) != 38 or len({row["filename"].casefold() for row in rows}) != 38):
+            or len(rows) != 44 or len({row["filename"].casefold() for row in rows}) != 44):
         raise ReleaseError("Unexpected candidate scope or missing sources.")
     return changes, rows
 
@@ -65,6 +65,19 @@ def _added_components(changes: dict, pins: dict) -> list[dict]:
         rows.append(row)
 
     add("brotli", "1.2.1", "MIT", "_internal/brotli-1.2.1.dist-info/licenses/LICENSE")
+    crypto = "_internal/cryptography-51.0.1.dist-info/licenses/"
+    add("cryptography", "51.0.1", "Apache-2.0 OR BSD-3-Clause",
+        crypto + "LICENSE; " + crypto + "LICENSE.APACHE; " + crypto + "LICENSE.BSD; "
+        "licenses/CRYPTOGRAPHY-CRATES.txt; licenses/CRYPTOGRAPHY-CRATES.json")
+    add("OpenSSL for cryptography", "4.1.1", "Apache-2.0", "licenses/OpenSSL for cryptography.txt",
+        parent=native["cryptography"][0])
+    add("cffi", "2.1.1", "MIT-0 AND MIT", "_internal/cffi-2.1.1.dist-info/licenses/LICENSE; licenses/cffi.txt")
+    add("pycparser", "3.12", "BSD-3-Clause", "_internal/pycparser-3.12.dist-info/licenses/LICENSE",
+        parent="MusicVault.exe")
+    add("segno", "1.6.6", "BSD-3-Clause", "_internal/segno-1.6.6.dist-info/licenses/LICENSE",
+        parent="MusicVault.exe")
+    add("PyInstaller OpenSSL runtime hook", "2026.6", "Apache-2.0",
+        "licenses/PyInstaller OpenSSL runtime hook.txt", parent="MusicVault.exe")
     add("pycryptodomex", "3.23.0", "BSD-2-Clause AND LicenseRef-Public-Domain",
         "_internal/pycryptodomex-3.23.0.dist-info/LICENSE.rst")
     add("websockets", "17.1", "BSD-3-Clause", "_internal/websockets-17.1.dist-info/licenses/LICENSE")

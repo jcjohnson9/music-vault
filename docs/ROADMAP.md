@@ -2,7 +2,7 @@
 
 Music Vault is a standalone, local-first personal music system. It is a
 personal-only product with no monetization plan. It has no Watchtower runtime
-dependency and no planned Watchtower integration. Android is a separate future
+dependency and no planned Watchtower integration. Android is a separate preview
 application, Prime interoperability is optional, and personal radio is a major
 future branch rather than a V1 requirement.
 
@@ -37,7 +37,8 @@ its index is cold. File scans and optional sync tools must not gate local
 listening. Keep full acquisition checks at use time and show pending health
 as pending, never as zero missing files or a successful provider test.
 
-The old Batch 12 export was proposed, never implemented;
+The [Android preview](ANDROID.md) implements the selected-playlist use case.
+There is no general-purpose full-library export;
 the numbered future sections are advisory history, not an active execution
 sequence. Bulk personal-library corrections, destructive cleanup, new
 authentication and public V1.1 publication require separate bounded approval.
@@ -379,8 +380,8 @@ and incremental reconciliation.
 
 **Non-goals:** No Android application in this batch and no cloud account system.
 
-**Status:** Planned companion contract after desktop work. The first use case
-is selected playlists, not whole-library replication.
+**Status:** The first contract is implemented for selected playlists via
+explicit, short-lived transfers. The full-library export is not implemented.
 
 ## Batch 13 — Independent Android Music Vault Foundation
 
@@ -393,8 +394,9 @@ and an independently maintainable synchronization boundary.
 **Non-goals:** No embedding of PySide6 code and no requirement that the desktop
 application be running for ordinary mobile playback.
 
-**Status:** Requested alongside the desktop reassessment. Start with an
-explicit local transfer, offline browsing and playback independent of the PC.
+**Status:** Native Android development preview. Offline storage, playback
+and explicit local pairing are separate from the Windows package. Physical
+phone validation and a public distribution decision remain separate steps.
 
 ## Batch 14 — Personal Radio Data Model and Program Timeline
 

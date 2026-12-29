@@ -19,6 +19,8 @@ ALLOWED_PUBLIC_IMAGES = {
 
 FORBIDDEN_DIRECTORY_NAMES = {
     ".venv",
+    ".gradle",
+    ".kotlin",
     "venv",
     "env",
     "_archive",
@@ -69,6 +71,10 @@ ARCHIVE_SUFFIXES = {
     ".rar",
 }
 PACKAGED_BINARY_SUFFIXES = {
+    ".apk",
+    ".apks",
+    ".aab",
+    ".idsig",
     ".exe",
     ".dll",
     ".pyd",
@@ -89,12 +95,16 @@ BINARY_SUFFIXES = (
     | {".ico", ".pdf"}
 )
 LOCAL_SECRET_SUFFIXES = {
+    ".jks",
+    ".keystore",
     ".pem",
     ".pfx",
     ".p12",
     ".key",
 }
 RUNTIME_BASENAMES = {
+    "local.properties",
+    "android_library_id.txt",
     "discogs_token.txt",
     "youtube_api_key.txt",
     "music_vault_config.json",

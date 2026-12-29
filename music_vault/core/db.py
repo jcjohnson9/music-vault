@@ -526,7 +526,13 @@ class MusicVaultDB:
         is_new_database = not tables.intersection({"tracks", "playlists", "playlist_tracks"})
 
         if is_new_database:
+            # A sqlite3 context alone does not begin a transaction for DDL.
+            # Commit the entire blank library once, after the integrity check.
+            self.conn.execute("BEGIN IMMEDIATE")
             with self.conn:
+                if (self.conn.execute("PRAGMA user_version").fetchone()[0] != version
+                        or self._table_names() != tables):
+                    raise RuntimeError("The library changed during setup. Reopen Music Vault.")
                 self._create_base_tables()
                 self._create_support_tables_and_indexes()
                 create_metadata_schema(self.conn)

@@ -86,7 +86,68 @@ def cargo_materials(
     return {"packages": len(rows), "notices": len(notices), "projection_sha256": CARGO_PROJECTION}
 
 
+def _crypto_sources(lock: bytes, registry: Path, licenses: Path, dest: Path) -> dict:
+    """Preserve the entire locked registry set, including build-only crates.
+
+    These are a conservative superset, not a claim that every build helper
+    is linked. Each digest comes from the pinned upstream sdist.
+    """
+    packages = tomllib.loads(lock.decode("utf-8"))["package"]
+    dest.mkdir()
+    rows = []
+    with (licenses / "CRYPTOGRAPHY-CRATES.txt").open("xb") as notices:
+        for package in packages:
+            if "source" not in package:
+                continue
+            if package["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+                raise ReleaseError("Unexpected cryptography crate registry.")
+            name = package["name"] + "-" + package["version"]
+            filename = name + ".crate"
+            if "/" in filename or "\\" in filename or ":" in filename:
+                raise ReleaseError("Invalid crate name.")
+            original = registry / filename
+            if not original.is_file() or is_reparse_or_link(original):
+                raise ReleaseError("Missing cryptography source: " + filename)
+            target = dest / filename
+            if target.exists():
+                raise ReleaseError("Duplicate cryptography source.")
+            shutil.copyfile(original, target)
+            if sha256_file(target) != package["checksum"]:
+                raise ReleaseError("Cryptography crate hash mismatch: " + filename)
+            with tarfile.open(target) as archive:
+                meta = tomllib.loads(archive.extractfile(name + "/Cargo.toml").read().decode())["package"]
+                if (meta["name"], meta["version"]) != (package["name"], package["version"]):
+                    raise ReleaseError("Crate coordinate mismatch.")
+                texts = sorted(
+                    f.name for f in archive if f.isfile() and f.name.startswith(name + "/")
+                    and f.name.count("/") == 1 and f.name.split("/")[1].upper().startswith(
+                        ("COPY", "LICENSE", "LICENCE", "NOTICE")
+                    )
+                )
+                if not texts or not meta.get("license"):
+                    raise ReleaseError("Missing crate notices.")
+                for path in texts:
+                    text = archive.extractfile(path).read(500_001)
+                    if not text.strip() or len(text) > 500_000 or b"\0" in text:
+                        raise ReleaseError("Malformed crate notice.")
+                    notices.write(path.encode() + b"\n\n" + text + b"\n\n")
+                rows.append({"source": filename, "sha256": package["checksum"],
+                             "license": meta["license"], "notices": texts})
+    if len(rows) != 33:
+        raise ReleaseError("Cryptography dependency coverage changed.")
+    write_json(licenses / "CRYPTOGRAPHY-CRATES.json", rows)
+    return {"locked_registry_sources": len(rows), "notices": sum(len(r["notices"]) for r in rows)}
+
+
 def _selected(filename: str, name: str) -> bool:
+    if filename == "PyInstaller OpenSSL runtime hook":
+        return name in {"LICENSE", "_pyinstaller_hooks_contrib/rthooks/pyi_rth_cryptography_openssl.py"}
+    if filename == "cryptography":
+        return name == "Cargo.lock"
+    if filename == "cffi":
+        return name.startswith("src/c/libffi_x86_x64/") and name.split("/")[-1] in {
+            "ffi.c", "ffi.h", "ffitarget.h", "prep_cif.c", "types.c", "win32.c",
+        }
     if filename == "Deno":
         return name in {
             "LICENSE.md", "Cargo.lock", "cli/tsc/dts/node/LICENSE",
@@ -114,10 +175,10 @@ def _notices(source: Path, row: dict) -> dict[str, bytes]:
             if name in result or not 0 < member.size <= 4_000_000:
                 raise ReleaseError("Invalid candidate attribution.")
             value = archive.extractfile(member).read()
-            if name in FFMPEG_HEADERS:
+            if name in FFMPEG_HEADERS or row["component"] == "cffi":
                 end = value.find(b"%ifndef") if name.endswith(".asm") else value.find(b"*/") + 2
                 if end < 300 or b"Copyright" not in value[:end]:
-                    raise ReleaseError("FFmpeg notice boundary changed.")
+                    raise ReleaseError("Vendor notice boundary changed.")
                 value = value[:end]
             result[name] = value
     return result
@@ -135,7 +196,12 @@ def emit_candidate_notices(
     if qt != {"archive_count": 5, "attribution_count": 107}:
         raise ReleaseError("Qt attribution coverage changed.")
     details = {"qt": qt}
+    details["cryptography"] = _crypto_sources(
+        _notices(sources, pins["cryptography"])["Cargo.lock"],
+        registry, licenses, sources / "cryptography-crates",
+    )
     for name, required in (
+        ("OpenSSL for cryptography", 1), ("cffi", 6), ("PyInstaller OpenSSL runtime hook", 2),
         ("certifi", 1), ("urllib3", 1), ("ffmpeg", 6), ("Deno", 5), ("V8", 20), ("typescript", 2),
     ):
         items = _notices(sources, pins[name])

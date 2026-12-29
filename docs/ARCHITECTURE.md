@@ -13,6 +13,8 @@ provides the user interface, Qt Multimedia provides playback through
 | `run.py` | Source entry point that creates and starts the application. |
 | `music_vault/version.py` | Authoritative application name, current-tree version, release channel, public user agent, and Windows resource values. |
 | `music_vault/app.py` | Main PySide6 window, view orchestration, playback, queue, settings, Sync Center integration, and status updates. |
+| `music_vault/phone/`, `music_vault/ui/phone_transfer.py` | Explicit playlist snapshot, local file checks and ephemeral desktop transfer with no network listener until the user chooses to pair. |
+| `android/` | Separate native Android offline library with one Media3 engine. [Pairing, consent and transfer contract](ANDROID.md). |
 | `music_vault/core/db.py` | Versioned additive SQLite migrations, process-local migration/initialization startup state, failure history, and compatibility library/playlist APIs. |
 | `music_vault/core/sync_schema.py` | Schema-v5 saved-source, source-item/run, global source identity/conflict, playlist-origin, index, and additive backfill definitions. |
 | `music_vault/core/sync_sources.py` | YouTube playlist identity normalization, stable storage keys, persistent source CRUD/order/destination/archive operations, and source-card projections. |

@@ -457,6 +457,7 @@ class ListeningController(QObject):
             "play_pause": host.toggle_play, "next": host.play_next,
             "previous": host.play_previous, "party": host.toggle_party_mode,
             "queue": self.open_queue, "search": self.open_search,
+            "android": lambda: host.send_to_android(),
             "back": self.back, "forward": self.forward,
         }
         collections = getattr(host, "listening_library", None)
