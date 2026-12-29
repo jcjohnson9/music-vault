@@ -33,13 +33,31 @@ PYZ_PACKAGES = {
 VENDOR_SIGNALS = "76bc10e33cd95bfb19f843983c9f51915f31b81b6a64ca53449246382b5dab67"
 
 
-def _vendor_runner_paths(path: Path) -> bool:
-    if sha256_file(path) != DENO_WINDOWS_SHA256:
+# Exact upstream build-machine records, not username or extension exclusions.
+# The Rust module is extracted unchanged from the PyPI wheel documented in
+# docs/CANDIDATE.md. A vendor update requires a fresh review.
+CRYPTO_RUST = "_internal/cryptography/hazmat/bindings/_rust.pyd"
+CRYPTO_RUST_SHA256 = "2ae1a27cbab160132751b03aea62b83a397ba1c050e17e786204c1061dc3468b"
+
+
+def _vendor_runner_paths(path: Path, relative: str) -> bool:
+    prefix = b"C:" + b"\\Users\\"
+    runner = prefix + b"runneradmin"
+    if relative == DENO:
+        pinned = DENO_WINDOWS_SHA256
+        expected = {runner: 2658, prefix + b"RUNNER~1": 113}
+    elif relative == CRYPTO_RUST:
+        pinned = CRYPTO_RUST_SHA256
+        expected = {runner: 170}
+    else:
         return False
     data = path.read_bytes()
-    prefix = b"C:" + b"\\Users\\"
+    if sha256_bytes(data) != pinned:
+        return False
+    if relative == CRYPTO_RUST and data.count(runner + b"\\.cargo\\") != 170:
+        return False
     matches = Counter(m[0] for rule in PERSONAL_PATH_PATTERNS for m in rule.finditer(data))
-    return matches == {prefix + b"runneradmin": 2658, prefix + b"RUNNER~1": 113}
+    return matches == expected
 
 
 def scan_package(root: Path) -> None:
@@ -49,8 +67,7 @@ def scan_package(root: Path) -> None:
         if violation_for_path(relative):
             raise ReleaseError("Forbidden path in internal package.")
         problems = scan_sensitive_bytes(file)
-        if (relative == DENO and problems == ["personal absolute path"]
-                and _vendor_runner_paths(file)):
+        if problems == ["personal absolute path"] and _vendor_runner_paths(file, relative):
             continue
         if problems:
             raise ReleaseError("Internal package sensitive-data scan failed: " + problems[0])

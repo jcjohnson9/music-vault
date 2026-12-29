@@ -59,10 +59,18 @@ phone library or public Android distribution is included in this rehearsal.
 
 The candidate checks executable resources, all native mappings, vendor files,
 the base Python archive, the packaged application modules and the bootloader
-inventory. The only accepted upstream scan signals are the two Windows
-build-runner spellings in the exact pinned Deno executable and the reviewed
-extractor signatures in code matching the verified yt-dlp sources. This is
-not a filename exception or a change to the public scanner.
+inventory. The only accepted upstream scan signals are the reviewed extractor
+signatures in code matching the verified yt-dlp sources and exact Windows
+build-runner records in two unmodified, hash-pinned upstream binaries: Deno
+and the cryptography Rust extension. This does not change the public scanner.
+
+For independent verification, the [PyPI 51.0.1 wheel](https://pypi.org/project/cryptography/51.0.1/#files)
+`cryptography-51.0.1-cp311-abi3-win_amd64.whl` has SHA-256
+`4cff43c6fde29acf0466adca952a9be5832e08fc4486d2e2bc500578b15c4854`.
+Its `cryptography/hazmat/bindings/_rust.pyd` has SHA-256
+`2ae1a27cbab160132751b03aea62b83a397ba1c050e17e786204c1061dc3468b`
+and exactly 170 upstream runner Cargo paths. An altered binary, different
+location, additional profile or separate sensitive-data finding still fails.
 
 ## Internal portable use
 
