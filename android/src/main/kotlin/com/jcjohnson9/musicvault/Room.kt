@@ -55,9 +55,9 @@ internal fun View.inset(x: Int, y: Int, right: Int = x, bottom: Int = y) {
     setPadding(context.dp(x), context.dp(y), context.dp(right), context.dp(bottom))
 }
 
-internal fun ComponentActivity.canvas(): LinearLayout {
+internal fun ComponentActivity.canvas(body: LinearLayout = column()): LinearLayout {
     enableEdgeToEdge()
-    val body = column().apply {
+    body.apply {
         setBackgroundColor(Room.dark)
         setOnApplyWindowInsetsListener { view, insets ->
             if (Build.VERSION.SDK_INT >= 30) {

@@ -60,14 +60,20 @@ class UiTest {
         error("Offline media controller did not update")
     }
 
+    private fun Activity.resize(width: Int, height: Int): View {
+        val page = findViewById<View>(android.R.id.content)
+        fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
+        page.requestLayout()
+        page.measure(exact(dp(width)), exact(dp(height)))
+        page.layout(0, 0, dp(width), dp(height))
+        return page
+    }
+
     private fun Activity.capture(name: String) {
         val folder = System.getenv("MV_ANDROID_REVIEW") ?: return
         val output = File(folder, name + ".png")
         require(output.parentFile!!.isDirectory && !output.exists())
-        val page = findViewById<View>(android.R.id.content)
-        fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
-        page.measure(exact(dp(390)), exact(dp(824)))
-        page.layout(0, 0, dp(390), dp(824))
+        val page = resize(390, 824)
         val bitmap = Bitmap.createBitmap(page.width, page.height, Bitmap.Config.ARGB_8888)
         page.draw(Canvas(bitmap))
         output.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
@@ -127,6 +133,35 @@ class UiTest {
         } finally { activity.pause().stop().destroy() }
     }
 
+    /** Simulate the content area remaining above the keyboard without replacing the activity. */
+    private fun LibraryActivity.checkCompactPlaylist() {
+        fun checkList(width: Int, height: Int, mini: Boolean) {
+            val views = resize(width, height).descendants().filter { it.isShown }.toList()
+            val list = views.filterIsInstance<androidx.recyclerview.widget.RecyclerView>().single()
+            val first = requireNotNull(list.getChildAt(0))
+            assertTrue("No complete row at $width × $height", first.height > 0 && first.height <= list.height)
+            assertEquals(mini, views.any { it.contentDescription == "Next song" })
+            assertEquals(1, views.count { it.contentDescription == "Back to playlists" })
+        }
+        val name = awaitLabel("Night drive")
+        assertTrue((name.parent.parent as View).performClick())
+        checkList(690, 321, true)
+        val field = window.decorView.descendants().filterIsInstance<android.widget.EditText>().single()
+        assertTrue(field.requestFocus())
+        field.setText("velvet")
+        checkList(320, 246, false)
+        checkList(690, 130, false)
+        assertTrue(field.hasFocus())
+        assertEquals("velvet", field.text.toString())
+        field.setText("no match")
+        resize(690, 130)
+        assertTrue(awaitLabel("No matching songs").isShown)
+        field.setText("")
+        checkList(390, 770, true)
+        onBackPressedDispatcher.onBackPressed()
+        assertNotNull(awaitLabel("Your library"))
+    }
+
     @Test fun mediaSessionResolvesOfflinePlaylistAndExposesControlsWithoutStartingAudio() {
         val app = RuntimeEnvironment.getApplication()
         val shelf = LibraryStore(app).send(synthetic()).shelves.first()
@@ -147,6 +182,8 @@ class UiTest {
                 val activity = Robolectric.buildActivity(LibraryActivity::class.java).setup()
                 try {
                     val screen = activity.get()
+                    screen.awaitLabel("Velvet room")
+                    screen.checkCompactPlaylist()
                     val current = screen.awaitLabel("Velvet room")
                     assertTrue((current.parent.parent as View).performClick())
                     assertNotNull(screen.awaitLabel("Test pressing"))

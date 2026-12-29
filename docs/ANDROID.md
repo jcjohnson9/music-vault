@@ -55,6 +55,10 @@ The phone is a listener, not a remote control for Windows.
    media session. Device decoder and output support vary; the app never
    silently transcodes a song to work around that.
 
+   On short screens, search takes priority. The large playlist header folds
+   away, and the mini-player can hide while the keyboard is open. Dismiss
+   the keyboard to get the extra space back. This doesn't stop playback.
+
 ### Later changes and recovery
 
 - This is on-demand, **one way**, PC to phone. Scan a fresh code to update

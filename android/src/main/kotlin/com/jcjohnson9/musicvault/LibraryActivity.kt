@@ -1,6 +1,7 @@
 package com.jcjohnson9.musicvault
 
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.view.Gravity
@@ -22,11 +23,25 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.common.util.concurrent.ListenableFuture
 import java.util.concurrent.Executors
 
+/** Fit before measuring rows. Window insets, the IME and the mini-player all
+ * change the actual viewport independently of Configuration.screenHeightDp.
+ * Keep the same list and editor so resizing cannot discard focus or a query. */
+private class LibraryColumn(context: Context) : LinearLayout(context) {
+    init { orientation = VERTICAL }
+
+    var fit: (heightDp: Int) -> Unit = {}
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val available = MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom
+        fit((available / resources.displayMetrics.density).toInt())
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+}
+
 @UnstableApi
 class LibraryActivity : ComponentActivity() {
     private val disk = Executors.newSingleThreadExecutor()
     private val files by lazy { LibraryStore(this) }
-    private lateinit var body: LinearLayout
     private lateinit var page: FrameLayout
     private lateinit var playerBar: LinearLayout
     private var fullPlayer: PlayerPanel? = null
@@ -71,9 +86,13 @@ class LibraryActivity : ComponentActivity() {
         showPlayer = savedInstanceState?.getBoolean("player") == true
         trackScroll = savedInstanceState?.getInt("scroll") ?: 0
         libraryScroll = savedInstanceState?.getInt("libraryScroll") ?: 0
-        body = canvas()
+        val body = LibraryColumn(this)
         page = body.put(FrameLayout(this), MATCH, 0, 1f)
         playerBar = body.put(row())
+        body.fit = { height ->
+            playerBar.visibility = if (height >= 298 && playerBar.childCount > 0) View.VISIBLE else View.GONE
+        }
+        canvas(body)
         page.addView(label("Opening your library…", 16, Room.muted).apply { gravity = Gravity.CENTER })
         onBackPressedDispatcher.addCallback(this, back)
     }
@@ -220,18 +239,24 @@ class LibraryActivity : ComponentActivity() {
     }
 
     private fun home(catalog: Catalog): View {
-        val outer = column()
+        val outer = LibraryColumn(this)
         val header = outer.put(row()).apply { inset(20, 12, 18, 8) }
         if (resources.configuration.screenWidthDp < 364 || resources.configuration.fontScale > 1.15f) {
             header.put(mark(), dp(31), dp(31))
             header.put(View(this), 0, 1, 1f)
         } else header.put(brand(), 0, FIT, 1f)
         header.put(button("Sync from PC", false, R.drawable.ic_sync) { sync() }, FIT)
-        outer.put(label("Your library", 32).apply { inset(21, 10, 21, 4) })
+        val heading = outer.put(label("Your library", 32).apply { inset(21, 10, 21, 4) })
         val unique = catalog.selections.flatMap { batch ->
             batch.tracks.keys.map { batch.library to it }
         }.toSet().size
-        outer.put(label(quantity(unique, "song") + " saved offline", 14, Room.mint).apply { inset(22, 0, 22, 15) })
+        val count = outer.put(label(quantity(unique, "song") + " saved offline", 14, Room.mint).apply {
+            inset(22, 0, 22, 15)
+        })
+        outer.fit = { height ->
+            heading.visibility = if (height >= 290) View.VISIBLE else View.GONE
+            count.visibility = if (height >= 240) View.VISIBLE else View.GONE
+        }
         val shelves = catalog.shelves
         val entries = shelves.mapIndexed { i, shelf ->
             RowItem(shelf.playlist.name, quantity(shelf.songs.size, "song") + "   ·   " +
@@ -260,12 +285,14 @@ class LibraryActivity : ComponentActivity() {
     }
 
     private fun detail(shelf: Shelf): View {
-        val outer = column()
+        val outer = LibraryColumn(this)
         val head = outer.put(row()).apply { inset(7, 8) }
-        head.put(iconButton("Back to playlists", R.drawable.ic_arrow) {
+        fun backButton() = iconButton("Back to playlists", R.drawable.ic_arrow) {
             query = ""; back.handleOnBackPressed()
-        }, dp(48), dp(48))
-        head.put(eyebrow("Saved offline").apply { gravity = Gravity.CENTER }, 0, FIT, 1f)
+        }
+        head.put(backButton(), dp(48), dp(48))
+        val caption = head.put(eyebrow("Saved offline").apply { gravity = Gravity.CENTER }, 0, FIT, 1f)
+        val offline = caption.text
         head.put(iconButton("Remove from phone", R.drawable.ic_remove) { confirmRemove(shelf) }, dp(48), dp(48))
         val title = outer.put(row()).apply { inset(20, 4, 20, 12) }
         val art = title.put(art(14), dp(76), dp(76))
@@ -278,6 +305,7 @@ class LibraryActivity : ComponentActivity() {
         names.put(label(quantity(shelf.songs.size, "song") +
             if (length > 0) "   ·   $length min" else "", 13, Room.muted, lines = 1))
         val toolbar = outer.put(row()).apply { inset(18, 6, 18, 12) }
+        val inlineBack = toolbar.put(backButton(), dp(48), dp(48))
         val search = toolbar.put(EditText(this).apply {
             hint = "Find a song"
             setHintTextColor(Room.muted)
@@ -297,7 +325,7 @@ class LibraryActivity : ComponentActivity() {
             compoundDrawablePadding = dp(8)
         }, 0, FIT, 1f)
         toolbar.gap(8)
-        toolbar.put(iconButton("Shuffle playlist", R.drawable.ic_shuffle, Room.panel) {
+        val shuffle = toolbar.put(iconButton("Shuffle playlist", R.drawable.ic_shuffle, Room.panel) {
             play(shelf, shelf.songs.indices.random(), true)
         }, dp(48), dp(48))
         toolbar.gap(8)
@@ -313,8 +341,21 @@ class LibraryActivity : ComponentActivity() {
         val tracks = outer.put(list(rows, trackScroll), MATCH, 0, 1f)
         val empty = outer.put(label("No matching songs", 16, Room.muted).apply {
             gravity = Gravity.CENTER
-            inset(16, 32)
-        })
+            inset(16, 4)
+        }, MATCH, 0, 1f)
+        outer.fit = { height ->
+            // Keep the editor and a tappable result even in a landscape IME viewport.
+            val compact = height < 370
+            val tiny = height < 210
+            title.visibility = if (compact) View.GONE else View.VISIBLE
+            head.visibility = if (tiny) View.GONE else View.VISIBLE
+            inlineBack.visibility = if (tiny) View.VISIBLE else View.GONE
+            shuffle.visibility = if (tiny) View.GONE else View.VISIBLE
+            val text = if (compact) shelf.playlist.name else offline
+            if (caption.text != text) caption.text = text
+            if (tiny) toolbar.inset(10, 3, 18, 3) else toolbar.inset(18, 6, 18, 12)
+            tracks.inset(10, 0, 10, if (height < 250) 0 else 18)
+        }
         fun filter(text: String) {
             query = text
             val term = text.trim()
@@ -371,9 +412,7 @@ class LibraryActivity : ComponentActivity() {
         listAdapter?.select(item?.mediaId)
         if (showPlayer) fullPlayer?.update()
         playerBar.removeAllViews()
-        playerBar.visibility = View.GONE
         if (current == null || item == null || showPlayer) return
-        playerBar.visibility = View.VISIBLE
         playerBar.inset(12, 6, 12, 12)
         val card = playerBar.put(row()).apply {
             inset(9, 9, 4, 9)
