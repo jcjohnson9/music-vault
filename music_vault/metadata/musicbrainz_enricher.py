@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 if TYPE_CHECKING:
     import requests
 
+from music_vault.core.discovery_terms import labels
 from music_vault.core.runtime_policy import runtime_policy_for
 from music_vault.metadata.artist_images import validate_public_url
 from music_vault.metadata.schema import normalize_release_date
@@ -49,6 +50,7 @@ class MetadataCandidate:
     original_release_date: str | None = None
     release_group_first_release_date: str | None = None
     provider_reference: str | None = None
+    genres: tuple[str, ...] = ()
 
     @property
     def year(self) -> str | None:
@@ -323,6 +325,7 @@ class MusicBrainzProvider:
                         artwork_available=artwork_available,
                         provider_order=provider_order,
                         artist_credits=_structured_artist_credits(recording.get("artist-credit")),
+                        genres=labels(recording.get("genres")),
                         album_artist_credits=_structured_artist_credits(release_map.get("artist-credit")),
                         original_release_date=_release_date(recording.get("first-release-date")),
                         release_group_first_release_date=(

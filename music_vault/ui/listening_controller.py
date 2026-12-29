@@ -253,6 +253,8 @@ class ListeningController(QObject):
 
     def _capture_view(self):
         host = self.host
+        if self.history.current.route.kind == "rediscover" and host.listening_library.discovery.loading:
+            return replace(self.history.current, query=host.search_box.text())
         pending = self._browser_restore
         if pending is not None and pending.route == self.history.current.route:
             # Leaving a loading browser must not replace its saved canonical
@@ -407,8 +409,12 @@ class ListeningController(QObject):
         view = context.get("view")
         if isinstance(view, ViewState) and view.route == route:
             state = view
+            self.history.save(state)
         self._show(state)
         track_id = context.get("current_track_id")
+        if route.kind == "rediscover" and host.listening_library.discovery.loading:
+            host.listening_library.discovery.return_to_track(track_id)
+            return
         if track_id is not None and host.library_table.select_track(track_id):
             host.library_table.scroll_to_track(track_id)
             host.library_table.setFocus(Qt.ShortcutFocusReason)

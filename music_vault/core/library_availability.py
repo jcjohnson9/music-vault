@@ -19,6 +19,14 @@ from .safety import extract_source_video_id
 _HIDE = "hidden_library_track_v1:"
 
 
+def hidden_track_ids(conn: sqlite3.Connection) -> frozenset[int]:
+    """Hidden IDs only when the accepted path still matches, with no media I/O."""
+    return frozenset(row[0] for row in conn.execute(
+        "SELECT t.id FROM app_meta m JOIN tracks t ON m.value=t.path "
+        "WHERE m.key GLOB ? AND m.key=? || t.id", (_HIDE + "*", _HIDE),
+    ))
+
+
 class AvailabilityError(ValueError):
     """A repair was refused. Messages are safe to display in the review UI."""
 
@@ -151,10 +159,7 @@ class LibraryAvailability:
         self.ffprobe_path = ffprobe_path
 
     def hidden_track_ids(self) -> frozenset[int]:
-        return frozenset(row[0] for row in self.conn.execute(
-            "SELECT t.id FROM app_meta m JOIN tracks t ON m.value=t.path "
-            "WHERE m.key GLOB ? AND m.key=? || t.id", (_HIDE + "*", _HIDE),
-        ))
+        return hidden_track_ids(self.conn)
 
     def scan(self) -> tuple[TrackAvailability, ...]:
         hidden = self.hidden_track_ids()

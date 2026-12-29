@@ -227,7 +227,7 @@ def test_early_v6_unique_name_schema_upgrades_without_losing_artist_graph(
 
     reopened = MusicVaultDB(path)
     assert reopened.migration_performed and reopened.migrated_from_version == 6
-    assert reopened.conn.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert reopened.conn.execute("PRAGMA user_version").fetchone()[0] == 11
     assert not _single_column_is_unique(reopened.conn, "normalized_name")
     preserved = reopened.conn.execute(
         "SELECT id, artist_id FROM track_artist_credits WHERE track_id=?",

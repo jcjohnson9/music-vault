@@ -6,6 +6,9 @@ from pathlib import Path
 import sqlite3
 from threading import Event
 
+from .discovery import read_index
+from .discovery_terms import DiscoveryFilter, key as term_key
+from .library_availability import hidden_track_ids
 from .library_browser import (
     AlbumSummary, ArtistSummary, open_readonly_database,
     query_album_summaries, query_artist_summaries,
@@ -63,12 +66,15 @@ def load_search_catalog(db_path: Path, cancelled: Event) -> SearchCatalog:
         albums = query_album_summaries(conn, include_covers=False)
         artists = query_artist_summaries(conn)
         playlists = conn.execute("SELECT id, name FROM playlists ORDER BY name COLLATE NOCASE").fetchall()
+        discovery = read_index(conn, cancelled)
+        hidden = hidden_track_ids(conn)
 
     def entities():
         for track_id, title, artist, album, path in tracks:
             yield SearchEntity(
                 "track", str(track_id), title or Path(path).stem,
                 " · ".join(filter(None, (artist, album))), track_id=track_id,
+                aliases=discovery.facts[track_id].aliases() if track_id not in hidden else (),
             )
         for item in albums:
             route = Route("album_tracks", entity_key=item.key, label=item.album_title)
@@ -81,6 +87,24 @@ def load_search_catalog(db_path: Path, cancelled: Event) -> SearchCatalog:
             yield SearchEntity("playlist", str(playlist_id), name, "Playlist", payload=route)
         for kind, label in DESTINATIONS.items():
             yield SearchEntity("action", kind, label, "Open view", payload=Route(kind, label=label))
+        for token, tracks_in_group in discovery.postings.items():
+            kind, word = token
+            selection = DiscoveryFilter("all", (token,))
+            label = discovery.label(token)
+            count = len(tracks_in_group - hidden)
+            if not count:
+                continue
+            yield SearchEntity(
+                "discovery", f"{kind}:{word}", label,
+                f"{kind.title()} · {count} {'track' if count == 1 else 'tracks'}",
+                payload=Route("rediscover", entity_key=selection, section="all", label=label),
+                aliases=(f"{kind} {label}",),
+            )
+        for name, selection in discovery.saved:
+            yield SearchEntity(
+                "discovery", "saved:" + term_key(name), name, "Saved filter",
+                payload=Route("rediscover", entity_key=selection, section=selection.shelf, label=name),
+            )
         for key, label in _ACTIONS:
             yield SearchEntity("action", key, label, "Playback action")
 

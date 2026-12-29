@@ -17,8 +17,8 @@ import unicodedata
 from typing import Iterable, Literal
 
 
-SearchKind = Literal["track", "album", "artist", "playlist", "action"]
-GROUP_ORDER: tuple[SearchKind, ...] = ("track", "album", "artist", "playlist", "action")
+SearchKind = Literal["track", "album", "artist", "playlist", "action", "discovery"]
+GROUP_ORDER: tuple[SearchKind, ...] = ("track", "album", "artist", "playlist", "discovery", "action")
 MAX_RESULTS = 100
 MAX_FUZZY_CANDIDATES = 256
 _MAX_QUERY_CHARS = 256
@@ -83,7 +83,12 @@ def group_results(results: Iterable[SearchEntity]) -> tuple[SearchGroup, ...]:
     grouped: dict[SearchKind, list[SearchEntity]] = defaultdict(list)
     for entity in results:
         grouped[entity.kind].append(entity)
-    return tuple(SearchGroup(kind, tuple(grouped[kind])) for kind in GROUP_ORDER if grouped[kind])
+    order = GROUP_ORDER
+    # A direct facet or collection hit must remain reachable above a long
+    # list of songs carrying that same term. Track-to-track rank never changes.
+    if grouped["discovery"] and next(iter(grouped)) == "discovery":
+        order = ("discovery", *(kind for kind in GROUP_ORDER if kind != "discovery"))
+    return tuple(SearchGroup(kind, tuple(grouped[kind])) for kind in order if grouped[kind])
 
 
 def track_result_ids(results: Iterable[SearchEntity]) -> tuple[int, ...]:

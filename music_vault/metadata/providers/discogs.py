@@ -20,6 +20,7 @@ from typing import Any
 
 import requests
 
+from music_vault.core.discovery_terms import labels
 from music_vault.core.runtime_policy import runtime_policy_for
 from music_vault.metadata.artist_images import validate_public_url
 from music_vault.metadata.matching import text_similarity
@@ -472,6 +473,8 @@ def parse_discogs_release(
         artwork=_front_artwork(payload, release_id, provider_page_url),
         is_compilation=is_compilation,
         is_official=is_official,
+        genres=labels(payload.get("genres")),
+        styles=labels(payload.get("styles")),
         provider_order=provider_order,
         reasons=tuple(dict.fromkeys(reasons)),
         field_scores=field_scores,

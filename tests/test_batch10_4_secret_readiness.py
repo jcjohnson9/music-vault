@@ -4,10 +4,12 @@ import json
 import shutil
 import sqlite3
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from music_vault.core.db import CURRENT_SCHEMA_VERSION, MusicVaultDB
+from music_vault.core.discovery_schema import DISCOVERY_TABLES
 from music_vault.metadata.intelligence_settings import DiscogsTokenStore
 
 
@@ -43,11 +45,13 @@ def _synthetic_runtime(
     return root, data, token
 
 
-def _prepare_schema_six_database(data: Path) -> None:
+def _prepare_previous_database(data: Path) -> None:
     database = data / "music_vault.sqlite3"
     db = MusicVaultDB(database, backup_dir=data / "backups")
     db.close()
     with sqlite3.connect(database) as connection:
+        for table in DISCOVERY_TABLES:
+            connection.execute(f'DROP TABLE "{table}"')
         connection.execute(f"PRAGMA user_version={CURRENT_SCHEMA_VERSION - 1}")
 
 
@@ -134,7 +138,12 @@ def test_migration_only_window_construction_does_not_read_discogs_token(
     qapp,
 ) -> None:
     root, data, token = _synthetic_runtime(tmp_path, metadata_enabled=True)
-    _prepare_schema_six_database(data)
+    from music_vault import app as app_module
+
+    _prepare_previous_database(data)
+    # Exercise an accepted upgrade in this test's disposable library only.
+    confirm = Mock(return_value=True)
+    monkeypatch.setattr(app_module, "confirm_discovery_upgrade", confirm)
     window, paths, clear_icon_cache = _construct_window_without_token_read(
         root=root,
         token=token,
@@ -142,6 +151,7 @@ def test_migration_only_window_construction_does_not_read_discogs_token(
         qapp=qapp,
     )
     try:
+        confirm.assert_called_once_with()
         assert window.db.migration_performed is True
         assert window.runtime_policy.startup_provider_work_deferred is True
         assert window.discogs_provider_status.text() == (

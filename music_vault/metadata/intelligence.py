@@ -1542,6 +1542,13 @@ class MetadataIntelligenceService:
                 }
                 candidate = ensemble.discogs_candidate
                 mb = ensemble.musicbrainz_candidate
+                if (state in {"applied", "applied_with_gaps"} and result.change_group_id
+                        and not decision.critical_conflicts and not ensemble.provider_disagreement):
+                    from music_vault.core.discovery_evidence import capture_catalogue
+
+                    for provider, accepted in (("discogs", candidate), ("musicbrainz", mb)):
+                        if accepted is not None and proposal.allows_provider(provider):
+                            capture_catalogue(db.conn, item.track_id, result.change_group_id, accepted)
                 if asset is not None and not ensemble.provider_disagreement:
                     from .accepted_artwork import prepare_front_intent
 

@@ -166,7 +166,7 @@ def _writer(conn: sqlite3.Connection):
 
 
 @contextmanager
-def materialize_proposal(conn: sqlite3.Connection, proposal):
+def materialize_proposal(conn: sqlite3.Connection, proposal, *, confirmed_recording=None):
     """Guard one proposal's complete field/identity/credit/album transaction.
 
     Callers skip their write callback when ``already_applied`` is true. A retry
@@ -251,6 +251,11 @@ def materialize_proposal(conn: sqlite3.Connection, proposal):
              fingerprint, _json(before), _json(after),
              _json([e.evidence_key for e in proposal.evidence]), utc_now()),
         )
+        if confirmed_recording is not None and transaction.changed:
+            from music_vault.core.discovery_evidence import capture_catalogue
+
+            capture_catalogue(conn, proposal.track_id, transaction.identifier,
+                              confirmed_recording, confirmed=True)
 
 
 def _restore_rows(conn, table: str, track_id: int, rows: list[dict]) -> None:

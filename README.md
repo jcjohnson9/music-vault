@@ -127,10 +127,16 @@ These development controls are not part of the immutable v1.0.0 download.
 
 Liked Tracks, Recently Played, and Rediscover keep listening local. Use the heart
 in Now Playing or Like in a track/search menu. Favorites belong to the canonical
-track and never add it to a playlist. Recently Added and Downloaded remain in
-the library's More menu and global search; Recently Played is a distinct view.
-Open History for paginated playback occurrences, or Rediscover for favorites to
-revisit and tracks with no recorded plays. Neither collection calls a provider.
+track and never add it to a playlist. Recently Added is in the sidebar;
+Downloaded is in More. Recently Played is a distinct view. Open History for
+individual playback occurrences.
+
+Start with **Rediscover → Today's picks** for a daily rotation, or use Filters
+to mix genres, styles and decades. Give the rules a name to save a local
+collection. Ctrl+K finds it again. Right-click a track → Genres, styles &
+decade to inspect the evidence or make a reversible choice. Unknown means
+there's no reliable information, not that a song has no genre. [How discovery
+works](docs/LOCAL_DISCOVERY.md). Browsing does not call a provider or edit files.
 
 History starts only after the player progresses, not on selection or a failed
 play request. A meaningful listen is 30 seconds or half the known duration,
@@ -143,12 +149,13 @@ retention deletion or cloud export. Removed-library history remains unavailable
 rather than silently rebinding to another track; unavailable favorites can be
 explicitly removed through More → Unavailable favorites.
 
-Listening structures were introduced in schema 9. The current metadata identity
-foundation uses additive schema 10: upgrades from schema 8/9 create a verified
-backup, empty evidence/history structures, and a nullable credited-as field.
-Existing metadata, memberships, media, and artist display values are not
-repaired or backfilled at startup. Do not use the development EXE for an
-unapproved live migration gate. The public v1.0.0 download and tag remain unchanged.
+The development desktop app asks before updating a schema 10 library to
+**schema 11**. Choose **Not now** to exit unchanged. **Back up and update**
+verifies a database backup, adds five empty discovery tables and their indexes,
+and checks every previous table. Schema 8/9 upgrades also add the missing
+listening and metadata identity structures. There is no discovery backfill.
+Older versions require the earlier database. The public v1.0.0 download and
+tag remain unchanged.
 
 MusicBrainz and Discogs candidates retain provider-qualified identities and
 ordered credits, separating a track's credited name from the shared artist's
@@ -164,8 +171,8 @@ undoable change. MusicBrainz confirmation preserves the selected candidate's
 ordered identities and credited names without treating artwork-only selection
 as permission to replace song or release IDs. If metadata changes while the
 editor or an artwork request is open, the old confirmation is rejected for a
-fresh review. These editor safeguards use schema 10; no further startup
-migration or automatic personal-library correction is introduced.
+fresh review. The editor uses the existing schema 10 journal without rewriting
+prior history or automatically correcting the personal library.
 Track-scoped confirmation refuses shared-artist changes and unproven
 cross-catalogue release links that would require a separate identity review.
 

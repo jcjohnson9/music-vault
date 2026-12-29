@@ -8,6 +8,7 @@ import pytest
 
 from music_vault.core import db as database_module
 from music_vault.core.db import CURRENT_SCHEMA_VERSION, MusicVaultDB
+from music_vault.core.discovery_schema import DISCOVERY_TABLES
 from music_vault.core.listening_schema import LISTENING_TABLES, required_listening_indexes
 from music_vault.core.playlist_membership import PlaylistMembershipService
 from music_vault.core.sync_sources import SyncSourceService
@@ -58,7 +59,7 @@ def schema8(tmp_path, *, populated=True):
                 VALUES('synthetic-job',?,'{}','unchanged-created','unchanged-updated')""", (first,))
             db.conn.execute("UPDATE tracks SET created_at='original-created',updated_at='original-updated'")
     with db.conn:
-        for table in RESOLUTION_TABLES:
+        for table in RESOLUTION_TABLES + DISCOVERY_TABLES:
             db.conn.execute(f"DROP TABLE {table}")
         db.conn.execute("ALTER TABLE track_artist_credits DROP COLUMN credited_as")
         for table in LISTENING_TABLES:
@@ -71,7 +72,7 @@ def schema8(tmp_path, *, populated=True):
 
 def forbid_seeds(monkeypatch):
     def forbidden(*args, **kwargs):
-        raise AssertionError("Schema 8/10 additive startup must not reseed unrelated data")
+        raise AssertionError("Schema 8/11 additive startup must not reseed unrelated data")
     for name in (
         "create_metadata_schema", "create_remediation_schema", "create_sync_schema", "create_metadata_intelligence_schema",
         "seed_existing_metadata", "seed_existing_playlist_origins", "backfill_source_track_identities",
@@ -81,7 +82,7 @@ def forbid_seeds(monkeypatch):
         monkeypatch.setattr(database_module, name, forbidden)
 
 
-def test_populated8_to10_old_column_preservation_backup_and_current10_idempotence(tmp_path, monkeypatch):
+def test_populated8_to11_old_column_preservation_backup_and_current11_idempotence(tmp_path, monkeypatch):
     path, before = schema8(tmp_path)
     assert before["track_metadata_history"][1]
     assert before["track_artist_credits"][1]
@@ -102,16 +103,16 @@ def test_populated8_to10_old_column_preservation_backup_and_current10_idempotenc
     with monkeypatch.context() as media_guard:
         media_guard.setattr(Path, "open", forbid_media_open)
         migrated = MusicVaultDB(path, backup_dir=tmp_path / "backups")
-    assert CURRENT_SCHEMA_VERSION == 10
-    assert migrated.conn.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert CURRENT_SCHEMA_VERSION == 11
+    assert migrated.conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
     assert migrated.migration_performed and migrated.migrated_from_version == 8
-    assert migrated.migrated_to_version == 10
+    assert migrated.migrated_to_version == CURRENT_SCHEMA_VERSION
     assert snapshot(migrated.conn, before, old_credit_projection=True) == before
     columns = {row[1]: tuple(row) for row in migrated.conn.execute("PRAGMA table_info(track_artist_credits)")}
     assert columns["credited_as"][2:] == ("TEXT", 0, None, 0)
     assert migrated.conn.execute("SELECT COUNT(*) FROM track_artist_credits WHERE credited_as IS NOT NULL").fetchone()[0] == 0
-    assert set(snapshot(migrated.conn)) - set(before) == set(LISTENING_TABLES + RESOLUTION_TABLES)
-    for table in LISTENING_TABLES + RESOLUTION_TABLES:
+    assert set(snapshot(migrated.conn)) - set(before) == set(LISTENING_TABLES + RESOLUTION_TABLES + DISCOVERY_TABLES)
+    for table in LISTENING_TABLES + RESOLUTION_TABLES + DISCOVERY_TABLES:
         assert migrated.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
     indexes = {row[0] for row in migrated.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
     assert set(required_listening_indexes() + required_resolution_indexes()) <= indexes
@@ -134,12 +135,12 @@ def test_populated8_to10_old_column_preservation_backup_and_current10_idempotenc
     assert not (tmp_path / "dist" / "MusicVault" / "data").exists()
 
 
-def test_empty8_to10_preserves_all_existing_empty_columns(tmp_path, monkeypatch):
+def test_empty8_to11_preserves_all_existing_empty_columns(tmp_path, monkeypatch):
     path, before = schema8(tmp_path, populated=False)
     forbid_seeds(monkeypatch)
     db = MusicVaultDB(path)
     assert snapshot(db.conn, before, old_credit_projection=True) == before
-    assert db.conn.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert db.conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
     assert db.listening.favorite_ids() == set()
     assert db.listening.history_page() == []
     db.close()
@@ -197,7 +198,7 @@ def test_backup_equal_counts_but_changed_values_is_rejected_before_migration(tmp
 def test_older_supported_upgrade_and_fresh_database_install_empty_listening_tables(v0_database, tmp_path):
     for path in (v0_database(), tmp_path / "fresh.sqlite3"):
         db = MusicVaultDB(path)
-        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
         assert db.listening.history_page() == []
         assert db.listening.favorite_ids() == set()
         assert db.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
