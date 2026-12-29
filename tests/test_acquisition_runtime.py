@@ -53,7 +53,7 @@ def executable(monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, "_runtime_path", lambda: path)
     monkeypatch.setattr(
         runtime.subprocess, "run",
-        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="deno 2.9.5\nv8 synthetic\n"),
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="deno 2.9.10\nv8 synthetic\n"),
     )
     return path
 
@@ -72,7 +72,7 @@ def test_declared_pins_match_development_and_release_requirements():
 
 
 def test_all_package_versions_and_both_solver_resources_are_checked(packages):
-    assert runtime._check_packages() == ("2026.8.19", "0.8.0", None)
+    assert runtime._check_packages() == ("2026.12.12", "0.9.0", None)
 
 
 @pytest.mark.parametrize("dependency", tuple(runtime.ACQUISITION_PINS))
@@ -164,10 +164,10 @@ def test_runtime_probe_is_bounded_noninteractive_and_shell_free(executable, monk
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
-        return SimpleNamespace(returncode=0, stdout="deno 2.9.5\nv8 synthetic\n")
+        return SimpleNamespace(returncode=0, stdout="deno 2.9.10\nv8 synthetic\n")
 
     monkeypatch.setattr(runtime.subprocess, "run", run)
-    assert runtime._probe_runtime(str(executable), 0, 0) == ("2.9.5", None)
+    assert runtime._probe_runtime(str(executable), 0, 0) == ("2.9.10", None)
     command, options = calls[0]
     assert command == [str(executable), "--version"]
     assert options["shell"] is False
@@ -181,9 +181,9 @@ def test_runtime_probe_is_bounded_noninteractive_and_shell_free(executable, monk
 @pytest.mark.parametrize(
     ("returncode", "stdout", "expected"),
     [
-        (1, "deno 2.9.5\n", (None, "runtime_probe_failed")),
+        (1, "deno 2.9.10\n", (None, "runtime_probe_failed")),
         (0, "not deno", (None, "runtime_probe_failed")),
-        (0, "deno 2.9.5-injected\n", (None, "runtime_probe_failed")),
+        (0, "deno 2.9.10-injected\n", (None, "runtime_probe_failed")),
         (0, "deno 2.9.4\n", ("2.9.4", "runtime_version_mismatch")),
     ],
 )
@@ -239,7 +239,7 @@ def test_options_require_fresh_integrity_and_disable_remote_code_and_credentials
 
     def readiness(*, verify_integrity=False):
         checks.append(verify_integrity)
-        return runtime.AcquisitionReadiness(True, "2026.8.19", "0.8.0", "2.9.5", path)
+        return runtime.AcquisitionReadiness(True, "2026.12.12", "0.9.0", "2.9.10", path)
 
     monkeypatch.setattr(runtime, "acquisition_readiness", readiness)
     options = runtime.acquisition_ydl_options()
@@ -258,7 +258,7 @@ def test_options_require_fresh_integrity_and_disable_remote_code_and_credentials
 def test_public_summary_never_exposes_runtime_path_or_claims_network_success(monkeypatch):
     monkeypatch.setattr(runtime.sys, "frozen", False, raising=False)
     readiness = runtime.AcquisitionReadiness(
-        True, "2026.8.19", "0.8.0", "2.9.5", Path("synthetic-private-folder/deno.exe"),
+        True, "2026.12.12", "0.9.0", "2.9.10", Path("synthetic-private-folder/deno.exe"),
     )
     summary = readiness.public_summary()
     assert summary["runtime_source"] == "project_environment"
@@ -271,7 +271,7 @@ def test_public_summary_never_exposes_runtime_path_or_claims_network_success(mon
     assert readiness.public_summary()["runtime_source"] == "bundled"
 
 
-@pytest.mark.parametrize("untrusted", ["synthetic-secret", "file:///private", "2.9.5\nprivate", "2026.8.19+private"])
+@pytest.mark.parametrize("untrusted", ["synthetic-secret", "file:///private", "2.9.10\nprivate", "2026.12.12+private"])
 def test_public_summary_rejects_identifying_version_or_error_strings(untrusted):
     readiness = runtime.AcquisitionReadiness(False, untrusted, untrusted, untrusted, error_code=untrusted)
     summary = readiness.public_summary()

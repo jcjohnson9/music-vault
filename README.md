@@ -53,6 +53,9 @@ is complete on the v1.1.0 development line and is not part of public v1.0.0.
 
 ## V1.1 development
 
+The [desktop candidate](docs/CANDIDATE.md) uses its own offline verification
+and license inventory. It does not replace the public 1.0.0 release.
+
 The approved V1.1 desktop milestone starts with a supported, explicitly bundled
 acquisition stack and truthful stage-specific failure reporting. See
 [acquisition capability and disposable verification](docs/ACQUISITION.md).

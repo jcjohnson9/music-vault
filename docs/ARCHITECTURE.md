@@ -76,7 +76,7 @@ provides the user interface, Qt Multimedia provides playback through
 | `music_vault/metadata/artwork.py` | Validated content-addressed local and Cover Art Archive artwork storage. |
 | `music_vault/metadata/cover_art.py` | Compatibility helper for existing Cover Art Archive behavior. |
 | `MusicVault.spec` | PyInstaller configuration for the packaged Windows application. |
-| `tools/release/` | Deterministic portable/source-compliance builders, release manifest and checksum generation, license inventory, and fail-closed verification. |
+| `tools/release/` | Stable portable/source-compliance builders and a separate, offline [internal 1.1 rehearsal](CANDIDATE.md). The latter compares frozen code with a clean Git snapshot, maps native owners, checks source pins and generates notices before verifying both ZIPs. |
 | `tools/dev/profile_media_browsers.py` | Synthetic-only 300/1,000/5,000-track query, model, render, thumbnail, and revisit profiler. |
 | `tools/dev/run_party_mode_review.py` | Temporary synthetic-audio/artwork PartyCanvas/PartyModeWindow review matrix and bounded offscreen frame benchmark. |
 | `tools/dev/remediate_library_metadata.py` | Aggregate-only status, analyze, resume, explicitly confirmed apply/writeback, verify, report, and rollback interface. |

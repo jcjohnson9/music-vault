@@ -1,5 +1,9 @@
 # Music Vault portable binary: third-party notices
 
+This document describes the **v1.0.0** portable release. For the internal
+1.1 build see [candidate scope and notices](docs/CANDIDATE.md). Its offline
+rehearsal generates a separate inventory from the exact dependency set.
+
 Music Vault's own source files remain licensed under the repository's MIT
 License. The portable Windows application is a combined distribution that also
 contains third-party software under other licenses. It is not an MIT-only binary.

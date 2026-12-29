@@ -19,14 +19,14 @@ from pathlib import Path
 
 
 ACQUISITION_PINS = {
-    "yt-dlp": "2026.8.19",
-    "yt-dlp-ejs": "0.8.0",
-    "deno": "2.9.5",
-    "brotli": "1.2.0",
+    "yt-dlp": "2026.12.12",
+    "yt-dlp-ejs": "0.9.0",
+    "deno": "2.9.10",
+    "brotli": "1.2.1",
     "pycryptodomex": "3.23.0",
     "websockets": "17.1",
 }
-DENO_WINDOWS_SHA256 = "98f8c2a2d470e4ccb04c935c86ff8050817d877762aec5eaeeb9e409ccb3b9fd"
+DENO_WINDOWS_SHA256 = "428008ea031e5de664a50d321e1f628bde45d6d40d333e861868b1af412340b2"
 _ERROR_CODES = frozenset({
     "runtime_integrity_mismatch", "runtime_probe_failed", "runtime_probe_timeout",
     "runtime_version_mismatch", "dependency_version_mismatch", "solver_version_mismatch",

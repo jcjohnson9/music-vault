@@ -84,13 +84,20 @@ def generate(cache: Path, output: Path) -> dict[str, object]:
     fetch_sources(cache, offline=True)
     if output.exists():
         shutil.rmtree(output)
+    return emit_notices(cache, output, QT_ARCHIVES, "6.11.1")
+
+
+def emit_notices(cache: Path, output: Path, archives: dict[str, str], version: str) -> dict[str, int]:
+    """Write a fresh notice tree after the caller verifies all pinned archives."""
+    if set(archives) != set(QT_ARCHIVES):
+        raise ReleaseError("Incomplete Qt module inventory.")
     output.mkdir(parents=True)
 
     index_rows: list[dict[str, str]] = []
     archive_rows: list[dict[str, object]] = []
     license_rows: list[dict[str, str]] = []
     referenced_notice_rows: list[dict[str, str]] = []
-    for module, filename in QT_ARCHIVES.items():
+    for module, filename in archives.items():
         archive_path = cache / filename
         archive_rows.append({
             "module": module,
@@ -103,7 +110,15 @@ def generate(cache: Path, output: Path) -> dict[str, object]:
             attribution_names = sorted(
                 name for name in members if name.endswith("qt_attribution.json")
             )
-            if not attribution_names:
+            # In 6.12 the XSVG attribution and code moved into qtbase (GUI).
+            # Keep qtsvg's module licenses. Do not relax any other archive.
+            moved = (
+                module == "qtsvg" and version == "6.12.1"
+                and archive_rows[-1]["sha256"] == "6a7157a9a0556a129ae6582c7fbe57a0d6c0b83083cfcbd38d5d4a93b30c46e1"
+                and any(str(row["source_path"]).endswith("/src/gui/util/LICENSE.XSVG.txt")
+                        for row in referenced_notice_rows)
+            )
+            if not attribution_names and not moved:
                 raise ReleaseError(f"Qt source archive has no attributions: {filename}")
             root_name = _safe_member(next(iter(members))).parts[0]
             for name, member in sorted(members.items()):
@@ -191,7 +206,7 @@ def generate(cache: Path, output: Path) -> dict[str, object]:
         },
     )
     lines = [
-        "# Qt 6.11.1 third-party attributions",
+        f"# Qt {version} third-party attributions",
         "",
         "Generated from the hash-pinned official PySide/Qt source archives listed in",
         "`SOURCE_ARCHIVES.json`. The original Qt attribution JSON, referenced copyright",
