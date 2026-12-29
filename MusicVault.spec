@@ -2,6 +2,9 @@
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 from importlib.metadata import version as distribution_version
+from pathlib import Path
+
+from tools.release.frozen_metadata import clean_collected_metadata, frozen_metadata
 from PyInstaller.utils.win32.versioninfo import (
     FixedFileInfo,
     StringFileInfo,
@@ -28,7 +31,7 @@ if not acquisition.ready:
 acquisition_datas = collect_data_files('yt_dlp_ejs', includes=['**/*.js'])
 for dependency in ACQUISITION_PINS:
     # Distribution versions and license files remain inspectable when frozen.
-    acquisition_datas += copy_metadata(dependency)
+    acquisition_datas += frozen_metadata(copy_metadata(dependency), Path(workpath))
 
 # PyWinRT namespaces load projection extensions dynamically. Keep the exact
 # native closure proven by the Windows transport gate, not unrelated namespaces.
@@ -50,7 +53,7 @@ transport_datas = []
 for dependency, expected_version in transport_distributions.items():
     if distribution_version(dependency) != expected_version:
         raise RuntimeError(f"Native transport build preflight failed: {dependency} version")
-    transport_datas += copy_metadata(dependency)
+    transport_datas += frozen_metadata(copy_metadata(dependency), Path(workpath))
 # The projection wheels omit their MIT text, so metadata alone is insufficient.
 transport_datas += [
     ('licenses/PYWINRT-3.2.1-MIT.txt', 'licenses'),
@@ -151,6 +154,7 @@ def _keep_qt_runtime(entry):
 
 
 a.binaries = [entry for entry in a.binaries if _keep_qt_runtime(entry)]
+a.datas = list(clean_collected_metadata(a.datas, Path(workpath)))
 pyz = PYZ(a.pure)
 
 exe = EXE(

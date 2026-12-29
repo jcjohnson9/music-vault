@@ -1,0 +1,944 @@
+{
+  "schema_version": 1,
+  "application_version": "1.1.0",
+  "public_distribution_approved": false,
+  "additional_native_paths": {
+    "brotli": [
+      "_internal/_brotli.cp311-win_amd64.pyd"
+    ],
+    "Deno": [
+      "_internal/acquisition/deno.exe"
+    ],
+    "pycryptodomex": [
+      "_internal/Cryptodome/Cipher/_ARC4.pyd",
+      "_internal/Cryptodome/Cipher/_chacha20.pyd",
+      "_internal/Cryptodome/Cipher/_pkcs1_decode.pyd",
+      "_internal/Cryptodome/Cipher/_raw_aes.pyd",
+      "_internal/Cryptodome/Cipher/_raw_aesni.pyd",
+      "_internal/Cryptodome/Cipher/_raw_arc2.pyd",
+      "_internal/Cryptodome/Cipher/_raw_blowfish.pyd",
+      "_internal/Cryptodome/Cipher/_raw_cast.pyd",
+      "_internal/Cryptodome/Cipher/_raw_cbc.pyd",
+      "_internal/Cryptodome/Cipher/_raw_cfb.pyd",
+      "_internal/Cryptodome/Cipher/_raw_ctr.pyd",
+      "_internal/Cryptodome/Cipher/_raw_des.pyd",
+      "_internal/Cryptodome/Cipher/_raw_des3.pyd",
+      "_internal/Cryptodome/Cipher/_raw_ecb.pyd",
+      "_internal/Cryptodome/Cipher/_raw_eksblowfish.pyd",
+      "_internal/Cryptodome/Cipher/_raw_ocb.pyd",
+      "_internal/Cryptodome/Cipher/_raw_ofb.pyd",
+      "_internal/Cryptodome/Cipher/_Salsa20.pyd",
+      "_internal/Cryptodome/Hash/_BLAKE2b.pyd",
+      "_internal/Cryptodome/Hash/_BLAKE2s.pyd",
+      "_internal/Cryptodome/Hash/_ghash_clmul.pyd",
+      "_internal/Cryptodome/Hash/_ghash_portable.pyd",
+      "_internal/Cryptodome/Hash/_keccak.pyd",
+      "_internal/Cryptodome/Hash/_MD2.pyd",
+      "_internal/Cryptodome/Hash/_MD4.pyd",
+      "_internal/Cryptodome/Hash/_MD5.pyd",
+      "_internal/Cryptodome/Hash/_poly1305.pyd",
+      "_internal/Cryptodome/Hash/_RIPEMD160.pyd",
+      "_internal/Cryptodome/Hash/_SHA1.pyd",
+      "_internal/Cryptodome/Hash/_SHA224.pyd",
+      "_internal/Cryptodome/Hash/_SHA256.pyd",
+      "_internal/Cryptodome/Hash/_SHA384.pyd",
+      "_internal/Cryptodome/Hash/_SHA512.pyd",
+      "_internal/Cryptodome/Math/_modexp.pyd",
+      "_internal/Cryptodome/Protocol/_scrypt.pyd",
+      "_internal/Cryptodome/PublicKey/_curve25519.pyd",
+      "_internal/Cryptodome/PublicKey/_curve448.pyd",
+      "_internal/Cryptodome/PublicKey/_ec_ws.pyd",
+      "_internal/Cryptodome/PublicKey/_ed25519.pyd",
+      "_internal/Cryptodome/PublicKey/_ed448.pyd",
+      "_internal/Cryptodome/Util/_cpuid_c.pyd",
+      "_internal/Cryptodome/Util/_strxor.pyd"
+    ],
+    "websockets": [
+      "_internal/websockets/speedups.cp311-win_amd64.pyd"
+    ],
+    "winrt-runtime": [
+      "_internal/winrt/_winrt.cp311-win_amd64.pyd"
+    ],
+    "winrt-Windows.Foundation": [
+      "_internal/winrt/_winrt_windows_foundation.cp311-win_amd64.pyd"
+    ],
+    "winrt-Windows.Foundation.Collections": [
+      "_internal/winrt/_winrt_windows_foundation_collections.cp311-win_amd64.pyd"
+    ],
+    "winrt-Windows.Media": [
+      "_internal/winrt/_winrt_windows_media.cp311-win_amd64.pyd"
+    ],
+    "winrt-Windows.Media.Interop": [
+      "_internal/winrt/_winrt_windows_media_interop.cp311-win_amd64.pyd"
+    ],
+    "winrt-Windows.Storage.Streams": [
+      "_internal/winrt/_winrt_windows_storage_streams.cp311-win_amd64.pyd"
+    ],
+    "Microsoft Visual C++ runtime for PyWinRT": [
+      "_internal/winrt/MSVCP140.dll"
+    ]
+  },
+  "qt_component_notices": {
+    "CPython 3.7 buffer-protocol code used by Shiboken6": [
+      "3.7.0",
+      "pyside/a/aa3fe017d9dd7c36.json"
+    ],
+    "CPython 3.7 signature support code embedded by Shiboken6": [
+      "3.7.0",
+      "pyside/a/83c821afcfa0c55a.json"
+    ],
+    "libtiff statically linked into the Qt TIFF plugin": [
+      "4.7.2",
+      "qtimageformats/a/1ecfe3b8543e75a5.json"
+    ],
+    "libwebp statically linked into the Qt WebP plugin": [
+      "1.6.0",
+      "qtimageformats/a/dc12907e6244dec9.json"
+    ],
+    "PCRE2 statically linked into Qt Core": [
+      "10.49",
+      "qtbase/a/e7c9e32ba0658b9d.json"
+    ],
+    "FreeType statically linked into Qt GUI": [
+      "2.15.0",
+      "qtbase/a/16c31dac13bfdd3b.json"
+    ],
+    "HarfBuzz statically linked into Qt GUI": [
+      "15.1.0",
+      "qtbase/a/f48820e781cff888.json"
+    ],
+    "libpng statically linked into Qt GUI": [
+      "1.6.59",
+      "qtbase/a/0b6b513c0a509b8b.json"
+    ],
+    "libjpeg-turbo statically linked into the Qt JPEG plugin": [
+      "3.2.1",
+      "qtbase/a/4680257b09babe20.json"
+    ],
+    "TLSF statically linked into Qt Multimedia": [
+      "v3.1",
+      "qtmultimedia/a/1348ef3d5c731845.json"
+    ],
+    "TinyCBOR statically linked into Qt Core": [
+      "7.1",
+      "qtbase/a/76c17dd29ca7386c.json"
+    ],
+    "BLAKE2 reference implementation in Qt Core": [
+      "ed1974ea83433eba7b2d95c5dcd9ac33cb847913",
+      "qtbase/a/91d8dcf2f480912e.json"
+    ],
+    "MD4 implementation in Qt Core": [
+      "not stated",
+      "qtbase/a/97d70f52df0f6173.json"
+    ],
+    "MD5 implementation in Qt Core": [
+      "not stated",
+      "qtbase/a/a496d43b4fb51597.json"
+    ],
+    "SHA-1 implementation in Qt Core": [
+      "not stated",
+      "qtbase/a/322e9946b8934483.json"
+    ],
+    "SHA-3 brg_endian in Qt Core": [
+      "1.0.0",
+      "qtbase/a/c34b60bc0cf1a6f1.json"
+    ],
+    "SHA-3 Keccak in Qt Core": [
+      "3.2",
+      "qtbase/a/c34b60bc0cf1a6f1.json"
+    ],
+    "RFC6234 SHA-384/SHA-512 in Qt Core": [
+      "not stated",
+      "qtbase/a/816b2a0a4aaa5619.json"
+    ],
+    "SipHash implementation in Qt Core": [
+      "not stated",
+      "qtbase/a/4e34ab2b4c7631be.json"
+    ],
+    "Easing equations in Qt Core": [
+      "not stated",
+      "qtbase/a/88ad754a1af18736.json"
+    ],
+    "double-conversion statically linked into Qt Core": [
+      "3.4.0",
+      "qtbase/a/aedd6d34ce40092d.json"
+    ],
+    "Apache Tika MIME definitions embedded in Qt Core": [
+      "c29724782854bb5a319f4a1940d0828a58ace3f9",
+      "qtbase/a/8cd89c4ed15c12c7.json"
+    ],
+    "Unicode Character Database in Qt Core": [
+      "36",
+      "qtbase/a/43003b71686d344a.json"
+    ],
+    "Unicode CLDR data in Qt Core": [
+      "v48.2",
+      "qtbase/a/43003b71686d344a.json"
+    ],
+    "Emoji Segmenter in Qt GUI": [
+      "0.4.0",
+      "qtbase/a/4c89523d032b350a.json"
+    ],
+    "MD4C in Qt GUI": [
+      "0.6.0",
+      "qtbase/a/006fa07526ee5a71.json"
+    ],
+    "D3D12 Memory Allocator in Qt GUI": [
+      "v3.1.0",
+      "qtbase/a/96d17bdfcc653ca3.json"
+    ],
+    "Vulkan Memory Allocator in Qt GUI": [
+      "3.3.0",
+      "qtbase/a/70bed6f4543f8e2a.json"
+    ],
+    "Mipmap generator for D3D12 in Qt GUI": [
+      "0aa79bad78992da0b6a8279ddb9002c1753cb849",
+      "qtbase/a/36d185f15922dc6e.json"
+    ],
+    "sRGB color profile ICC file in Qt GUI": [
+      "not stated",
+      "qtbase/a/176e2282f85962d3.json"
+    ],
+    "Adobe Glyph List For New Fonts in Qt GUI": [
+      "1.7",
+      "qtbase/a/55403f6cba55bd55.json"
+    ],
+    "Anti-aliasing rasterizer from FreeType 2 in Qt GUI": [
+      "not stated",
+      "qtbase/a/cbaf66af47b348c3.json"
+    ],
+    "Smooth Scaling Algorithm in Qt GUI": [
+      "not stated",
+      "qtbase/a/cbaf66af47b348c3.json"
+    ],
+    "X Server helper in Qt GUI": [
+      "not stated",
+      "qtbase/a/cbaf66af47b348c3.json"
+    ],
+    "FreeType BDF support in Qt GUI": [
+      "not stated",
+      "qtbase/a/16c31dac13bfdd3b.json"
+    ],
+    "FreeType PCF support in Qt GUI": [
+      "not stated",
+      "qtbase/a/16c31dac13bfdd3b.json"
+    ],
+    "FreeType zlib/gzip code in Qt GUI": [
+      "not stated",
+      "qtbase/a/16c31dac13bfdd3b.json"
+    ],
+    "Vulkan API Registry used by Qt GUI": [
+      "1.4.308",
+      "qtbase/a/f4ac7ea63217a2f6.json"
+    ],
+    "WebGradients in Qt GUI": [
+      "not stated",
+      "qtbase/a/69edd41715ad37fc.json"
+    ],
+    "OpenGL Headers used by Qt OpenGL": [
+      "Revision 27684",
+      "qtbase/a/5f6e5fac3eddca04.json"
+    ],
+    "libpsl lookup code in Qt Network": [
+      "664f3dc85259ec65e30248a61fa1c45b7b0e4c3f",
+      "qtbase/a/422ec60c01dc943f.json"
+    ],
+    "Public Suffix List embedded in Qt Network": [
+      "2026-05-14_08-35-31_UTC",
+      "qtbase/a/422ec60c01dc943f.json"
+    ],
+    "Wintab API in Qt Windows plugins": [
+      "not stated",
+      "qtbase/a/bd936386617904a1.json"
+    ],
+    "tl::expected used by Qt Multimedia": [
+      "41d3e1f48d682992a2230b2a715bca38b848b269",
+      "qtbase/a/345fc938f3674d30.json"
+    ],
+    "DR Libs/dr_wav in Qt Multimedia": [
+      "0.14.6",
+      "qtmultimedia/a/cd5801d17047f905.json"
+    ],
+    "Signalsmith Stretch in Qt FFmpeg backend": [
+      "1.1.0",
+      "qtmultimedia/a/415d803c2e428461.json"
+    ],
+    "XSVG arc-handling code in Qt SVG": [
+      "0.2.1",
+      "qtbase/a/1dccbb348dd74f9c.json"
+    ],
+    "libjpeg-derived DCT code in FFmpeg": [
+      "not stated",
+      "qtmultimedia/a/89d68b11ac96ee54.json"
+    ],
+    "Boost math algorithms in FFmpeg": [
+      "not stated",
+      "qtmultimedia/a/89d68b11ac96ee54.json"
+    ],
+    "zlib Adler-32 code in FFmpeg": [
+      "not stated",
+      "qtmultimedia/a/89d68b11ac96ee54.json"
+    ],
+    "FFmpeg shared libraries used by Qt Multimedia": [
+      "9.0.2",
+      "qtmultimedia/a/89d68b11ac96ee54.json"
+    ]
+  },
+  "corresponding_source_archives": [
+    {
+      "component": "brotli",
+      "filename": "brotli-1.2.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/cf/81/1546c983678a9b4e77cb4718eaedd1b2caf24a6cdbf1eb8775938d22aff7/brotli-1.2.1.tar.gz",
+      "sha256": "02b2f7b5a83485efe448a44ddf7983def05c3bb1dcf917d4f7154070260e13de",
+      "size_bytes": 7389447,
+      "top_level": "brotli-1.2.1",
+      "version_checks": [
+        {
+          "path": "brotli-1.2.1/PKG-INFO",
+          "contains": [
+            "Version: 1.2.1"
+          ]
+        }
+      ],
+      "required_paths": [
+        "brotli-1.2.1/PKG-INFO"
+      ]
+    },
+    {
+      "component": "certifi",
+      "filename": "certifi-2026.11.20.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/51/33/4cd27639502f010084bcef7a2036391dd637439901341ce1a530f36f6e51/certifi-2026.11.20.tar.gz",
+      "sha256": "af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e",
+      "size_bytes": 128901,
+      "top_level": "certifi-2026.11.20",
+      "version_checks": [
+        {
+          "path": "certifi-2026.11.20/PKG-INFO",
+          "contains": [
+            "Version: 2026.11.20"
+          ]
+        }
+      ],
+      "required_paths": [
+        "certifi-2026.11.20/PKG-INFO"
+      ]
+    },
+    {
+      "component": "Deno",
+      "filename": "deno-2.9.10-src.tar.gz",
+      "url": "https://codeload.github.com/denoland/deno/tar.gz/1765cc7e12d0fc7a8a6c4f13196ac36cacf86d9c",
+      "sha256": "c82fba6d2708b55ce0b10b82c5ad8fd47ef4387fa6e5e889588c45c4a93c3543",
+      "size_bytes": 35496619,
+      "top_level": "deno-1765cc7e12d0fc7a8a6c4f13196ac36cacf86d9c",
+      "version_checks": [
+        {
+          "path": "deno-1765cc7e12d0fc7a8a6c4f13196ac36cacf86d9c/cli/Cargo.toml",
+          "contains": [
+            "name = \"deno\"",
+            "version = \"2.9.10\""
+          ]
+        }
+      ],
+      "required_paths": [
+        "deno-1765cc7e12d0fc7a8a6c4f13196ac36cacf86d9c/cli/Cargo.toml"
+      ]
+    },
+    {
+      "component": "ffmpeg",
+      "filename": "ffmpeg-9.0.2.tar.xz",
+      "url": "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz",
+      "sha256": "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e",
+      "size_bytes": 12040788,
+      "top_level": "ffmpeg-9.0.2",
+      "version_checks": [
+        {
+          "path": "ffmpeg-9.0.2/RELEASE",
+          "contains": [
+            "9.0.2"
+          ]
+        }
+      ],
+      "required_paths": [
+        "ffmpeg-9.0.2/RELEASE"
+      ]
+    },
+    {
+      "component": "pycryptodomex",
+      "filename": "pycryptodomex-3.23.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/c9/85/e24bf90972a30b0fcd16c73009add1d7d7cd9140c2498a68252028899e41/pycryptodomex-3.23.0.tar.gz",
+      "sha256": "71909758f010c82bc99b0abf4ea12012c98962fbf0583c2164f8b84533c2e4da",
+      "size_bytes": 4922157,
+      "top_level": "pycryptodomex-3.23.0",
+      "version_checks": [
+        {
+          "path": "pycryptodomex-3.23.0/PKG-INFO",
+          "contains": [
+            "Version: 3.23.0"
+          ]
+        }
+      ],
+      "required_paths": [
+        "pycryptodomex-3.23.0/PKG-INFO"
+      ]
+    },
+    {
+      "component": "pyside",
+      "filename": "pyside-setup-everywhere-src-6.12.1.tar.xz",
+      "url": "https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.1-src/pyside-setup-everywhere-src-6.12.1.tar.xz",
+      "sha256": "0aa1cc6fccad1a3d326c01a793597d2c7cc9c81a9da2c2dd37e5d0bab04f2300",
+      "size_bytes": 18260624,
+      "top_level": "pyside-setup-everywhere-src-6.12.1",
+      "version_checks": [
+        {
+          "path": "pyside-setup-everywhere-src-6.12.1/sources/pyside6/.cmake.conf",
+          "contains": [
+            "set(pyside_MAJOR_VERSION \"6\")",
+            "set(pyside_MINOR_VERSION \"12\")",
+            "set(pyside_MICRO_VERSION \"1\")"
+          ]
+        },
+        {
+          "path": "pyside-setup-everywhere-src-6.12.1/sources/shiboken6/.cmake.conf",
+          "contains": [
+            "set(shiboken_MAJOR_VERSION \"6\")",
+            "set(shiboken_MINOR_VERSION \"12\")",
+            "set(shiboken_MICRO_VERSION \"1\")"
+          ]
+        }
+      ],
+      "required_paths": [
+        "pyside-setup-everywhere-src-6.12.1/LICENSES/LGPL-3.0-only.txt",
+        "pyside-setup-everywhere-src-6.12.1/LICENSES/GPL-2.0-only.txt",
+        "pyside-setup-everywhere-src-6.12.1/LICENSES/GPL-3.0-only.txt",
+        "pyside-setup-everywhere-src-6.12.1/sources/pyside6/.cmake.conf",
+        "pyside-setup-everywhere-src-6.12.1/sources/shiboken6/.cmake.conf"
+      ],
+      "license_checks": [
+        {
+          "path": "pyside-setup-everywhere-src-6.12.1/LICENSES/GPL-2.0-only.txt",
+          "contains": [
+            "GNU GENERAL PUBLIC LICENSE",
+            "Version 2, June 1991"
+          ]
+        },
+        {
+          "path": "pyside-setup-everywhere-src-6.12.1/LICENSES/GPL-3.0-only.txt",
+          "contains": [
+            "GNU GENERAL PUBLIC LICENSE",
+            "Version 3, 29 June 2007"
+          ]
+        },
+        {
+          "path": "pyside-setup-everywhere-src-6.12.1/LICENSES/LGPL-3.0-only.txt",
+          "contains": [
+            "GNU LESSER GENERAL PUBLIC LICENSE",
+            "Version 3, 29 June 2007"
+          ]
+        }
+      ]
+    },
+    {
+      "component": "qtbase",
+      "filename": "qtbase-everywhere-src-6.12.1.tar.xz",
+      "url": "https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtbase-everywhere-src-6.12.1.tar.xz",
+      "sha256": "cd837bb9fd631e20439a04eaa0c2f252f19ad92fdf5adf10229d0fbc2fab2d53",
+      "size_bytes": 51507200,
+      "top_level": "qtbase-everywhere-src-6.12.1",
+      "version_checks": [
+        {
+          "path": "qtbase-everywhere-src-6.12.1/.cmake.conf",
+          "contains": [
+            "set(QT_REPO_MODULE_VERSION \"6.12.1\")"
+          ]
+        },
+        {
+          "path": "qtbase-everywhere-src-6.12.1/CMakeLists.txt",
+          "contains": [
+            "project(QtBase",
+            "VERSION \"${QT_REPO_MODULE_VERSION}\""
+          ]
+        }
+      ],
+      "required_paths": [
+        "qtbase-everywhere-src-6.12.1/CMakeLists.txt",
+        "qtbase-everywhere-src-6.12.1/LICENSES/LGPL-3.0-only.txt",
+        "qtbase-everywhere-src-6.12.1/LICENSES/GPL-2.0-only.txt",
+        "qtbase-everywhere-src-6.12.1/LICENSES/GPL-3.0-only.txt",
+        "qtbase-everywhere-src-6.12.1/src/gui/util/LICENSE.XSVG.txt",
+        "qtbase-everywhere-src-6.12.1/.cmake.conf"
+      ],
+      "license_checks": [
+        {
+          "path": "qtbase-everywhere-src-6.12.1/LICENSES/GPL-2.0-only.txt",
+          "contains": [
+            "GNU GENERAL PUBLIC LICENSE",
+            "Version 2, June 1991"
+          ]
+        },
+        {
+          "path": "qtbase-everywhere-src-6.12.1/LICENSES/GPL-3.0-only.txt",
+          "contains": [
+            "GNU GENERAL PUBLIC LICENSE",
+            "Version 3, 29 June 2007"
+          ]
+        },
+        {
+          "path": "qtbase-everywhere-src-6.12.1/LICENSES/LGPL-3.0-only.txt",
+          "contains": [
+            "GNU LESSER GENERAL PUBLIC LICENSE",
+            "Version 3, 29 June 2007"
+          ]
+        }
+      ]
+    },
+    {
+      "component": "qtimageformats",
+      "filename": "qtimageformats-everywhere-src-6.12.1.tar.xz",
+      "url": "https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtimageformats-everywhere-src-6.12.1.tar.xz",
+      "sha256": "20a40732228cf0734c5b2335d4a816c1cab97dcdcc6d13073c0b1065e1c6c608",
+      "size_bytes": 1847108,
+      "top_level": "qtimageformats-everywhere-src-6.12.1",
+      "version_checks": [
+        {
+          "path": "qtimageformats-everywhere-src-6.12.1/.cmake.conf",
+          "contains": [
+            "set(QT_REPO_MODULE_VERSION \"6.12.1\")"
+          ]
+        },
+        {
+          "path": "qtimageformats-everywhere-src-6.12.1/CMakeLists.txt",
+          "contains": [
+            "project(QtImageFormats",
+            "VERSION \"${QT_REPO_MODULE_VERSION}\""
+          ]
+        }
+      ],
+      "required_paths": [
+        "qtimageformats-everywhere-src-6.12.1/CMakeLists.txt",
+        "qtimageformats-everywhere-src-6.12.1/LICENSES/LGPL-3.0-only.txt",
+        "qtimageformats-everywhere-src-6.12.1/LICENSES/GPL-2.0-only.txt",
+        "qtimageformats-everywhere-src-6.12.1/LICENSES/GPL-3.0-only.txt",
+        "qtimageformats-everywhere-src-6.12.1/.cmake.conf"
+      ],
+      "license_checks": [
+        {
+          "path": "qtimageformats-everywhere-src-6.12.1/LICENSES/GPL-2.0-only.txt",
+          "contains": [
+            "GNU GENERAL PUBLIC LICENSE",
+            "Version 2, June 1991"
+          ]
+        },
+        {
+          "path": "qtimageformats-everywhere-src-6.12.1/LICENSES/GPL-3.0-only.txt",
+          "contains": [
+            "GNU GENERAL PUBLIC LICENSE",
+            "Version 3, 29 June 2007"
+          ]
+        },
+        {
+          "path": "qtimageformats-everywhere-src-6.12.1/LICENSES/LGPL-3.0-only.txt",
+          "contains": [
+            "GNU LESSER GENERAL PUBLIC LICENSE",
+            "Version 3, 29 June 2007"
+          ]
+        }
+      ]
+    },
+    {
+      "component": "qtmultimedia",
+      "filename": "qtmultimedia-everywhere-src-6.12.1.tar.xz",
+      "url": "https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtmultimedia-everywhere-src-6.12.1.tar.xz",
+      "sha256": "5a125bc2bede8c6512296e0f3204a9922741fd144fcae7d4a66b3c007bb125e3",
+      "size_bytes": 10652900,
+      "top_level": "qtmultimedia-everywhere-src-6.12.1",
+      "version_checks": [
+        {
+          "path": "qtmultimedia-everywhere-src-6.12.1/.cmake.conf",
+          "contains": [
+            "set(QT_REPO_MODULE_VERSION \"6.12.1\")"
+          ]
+        },
+        {
+          "path": "qtmultimedia-everywhere-src-6.12.1/CMakeLists.txt",
+          "contains": [
+            "project(QtMultimedia",
+            "VERSION \"${QT_REPO_MODULE_VERSION}\""
+          ]
+        }
+      ],
+      "required_paths": [
+        "qtmultimedia-everywhere-src-6.12.1/CMakeLists.txt",
+        "qtmultimedia-everywhere-src-6.12.1/LICENSES/LGPL-3.0-only.txt",
+        "qtmultimedia-everywhere-src-6.12.1/LICENSES/GPL-2.0-only.txt",
+        "qtmultimedia-everywhere-src-6.12.1/LICENSES/GPL-3.0-only.txt",
+        "qtmultimedia-everywhere-src-6.12.1/.cmake.conf"
+      ],
+      "license_checks": [
+        {
+          "path": "qtmultimedia-everywhere-src-6.12.1/LICENSES/GPL-2.0-only.txt",
+          "contains": [
+            "GNU GENERAL PUBLIC LICENSE",
+            "Version 2, June 1991"
+          ]
+        },
+        {
+          "path": "qtmultimedia-everywhere-src-6.12.1/LICENSES/GPL-3.0-only.txt",
+          "contains": [
+            "GNU GENERAL PUBLIC LICENSE",
+            "Version 3, 29 June 2007"
+          ]
+        },
+        {
+          "path": "qtmultimedia-everywhere-src-6.12.1/LICENSES/LGPL-3.0-only.txt",
+          "contains": [
+            "GNU LESSER GENERAL PUBLIC LICENSE",
+            "Version 3, 29 June 2007"
+          ]
+        }
+      ]
+    },
+    {
+      "component": "qtsvg",
+      "filename": "qtsvg-everywhere-src-6.12.1.tar.xz",
+      "url": "https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtsvg-everywhere-src-6.12.1.tar.xz",
+      "sha256": "6a7157a9a0556a129ae6582c7fbe57a0d6c0b83083cfcbd38d5d4a93b30c46e1",
+      "size_bytes": 2342960,
+      "top_level": "qtsvg-everywhere-src-6.12.1",
+      "version_checks": [
+        {
+          "path": "qtsvg-everywhere-src-6.12.1/.cmake.conf",
+          "contains": [
+            "set(QT_REPO_MODULE_VERSION \"6.12.1\")"
+          ]
+        },
+        {
+          "path": "qtsvg-everywhere-src-6.12.1/CMakeLists.txt",
+          "contains": [
+            "project(QtSvg",
+            "VERSION \"${QT_REPO_MODULE_VERSION}\""
+          ]
+        }
+      ],
+      "required_paths": [
+        "qtsvg-everywhere-src-6.12.1/CMakeLists.txt",
+        "qtsvg-everywhere-src-6.12.1/LICENSES/LGPL-3.0-only.txt",
+        "qtsvg-everywhere-src-6.12.1/LICENSES/GPL-2.0-only.txt",
+        "qtsvg-everywhere-src-6.12.1/LICENSES/GPL-3.0-only.txt",
+        "qtsvg-everywhere-src-6.12.1/.cmake.conf"
+      ],
+      "license_checks": [
+        {
+          "path": "qtsvg-everywhere-src-6.12.1/LICENSES/GPL-2.0-only.txt",
+          "contains": [
+            "GNU GENERAL PUBLIC LICENSE",
+            "Version 2, June 1991"
+          ]
+        },
+        {
+          "path": "qtsvg-everywhere-src-6.12.1/LICENSES/GPL-3.0-only.txt",
+          "contains": [
+            "GNU GENERAL PUBLIC LICENSE",
+            "Version 3, 29 June 2007"
+          ]
+        },
+        {
+          "path": "qtsvg-everywhere-src-6.12.1/LICENSES/LGPL-3.0-only.txt",
+          "contains": [
+            "GNU LESSER GENERAL PUBLIC LICENSE",
+            "Version 3, 29 June 2007"
+          ]
+        }
+      ]
+    },
+    {
+      "component": "typing-extensions",
+      "filename": "typing_extensions-4.16.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/f6/cc/6253133b5bb138fc3306cebfbda2c520f545d36b5be2c7255cc528bb45d6/typing_extensions-4.16.0.tar.gz",
+      "sha256": "dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5",
+      "size_bytes": 113555,
+      "top_level": "typing_extensions-4.16.0",
+      "version_checks": [
+        {
+          "path": "typing_extensions-4.16.0/PKG-INFO",
+          "contains": [
+            "Version: 4.16.0"
+          ]
+        }
+      ],
+      "required_paths": [
+        "typing_extensions-4.16.0/PKG-INFO"
+      ]
+    },
+    {
+      "component": "urllib3",
+      "filename": "urllib3-2.8.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/d4/a4/bbf89623456fed491a6620fb1983795ae40d3bdd29baa3816895f4047240/urllib3-2.8.1.tar.gz",
+      "sha256": "e7d3300530d62cdca7358781619e2d9ec169098e948ec0a2c5bef45b652f6b95",
+      "size_bytes": 538743,
+      "top_level": "urllib3-2.8.1",
+      "version_checks": [
+        {
+          "path": "urllib3-2.8.1/PKG-INFO",
+          "contains": [
+            "Version: 2.8.1"
+          ]
+        }
+      ],
+      "required_paths": [
+        "urllib3-2.8.1/PKG-INFO"
+      ]
+    },
+    {
+      "component": "websockets",
+      "filename": "websockets-17.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/18/72/fba934cb3dff7a85d811820efffcd141ddd52b5a2a01637f64551373ff4d/websockets-17.1.tar.gz",
+      "sha256": "acfea4c20bf54384883ea33b1240fc1db4f52e190823a4e2b334bc3e8bfca96a",
+      "size_bytes": 187520,
+      "top_level": "websockets-17.1",
+      "version_checks": [
+        {
+          "path": "websockets-17.1/PKG-INFO",
+          "contains": [
+            "Version: 17.1"
+          ]
+        }
+      ],
+      "required_paths": [
+        "websockets-17.1/PKG-INFO"
+      ]
+    },
+    {
+      "component": "winrt-runtime",
+      "filename": "winrt_runtime-3.2.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/16/dd/acdd527c1d890c8f852cc2af644aa6c160974e66631289420aa871b05e65/winrt_runtime-3.2.1.tar.gz",
+      "sha256": "c8dca19e12b234ae6c3dadf1a4d0761b51e708457492c13beb666556958801ea",
+      "size_bytes": 21721,
+      "top_level": "winrt_runtime-3.2.1",
+      "version_checks": [
+        {
+          "path": "winrt_runtime-3.2.1/PKG-INFO",
+          "contains": [
+            "Version: 3.2.1"
+          ]
+        }
+      ],
+      "required_paths": [
+        "winrt_runtime-3.2.1/PKG-INFO"
+      ]
+    },
+    {
+      "component": "winrt-Windows.Foundation",
+      "filename": "winrt_windows_foundation-3.2.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/0c/55/098ce7ea0679efcc1298b269c48768f010b6c68f90c588f654ec874c8a74/winrt_windows_foundation-3.2.1.tar.gz",
+      "sha256": "ad2f1fcaa6c34672df45527d7c533731fdf65b67c4638c2b4aca949f6eec0656",
+      "size_bytes": 30485,
+      "top_level": "winrt_windows_foundation-3.2.1",
+      "version_checks": [
+        {
+          "path": "winrt_windows_foundation-3.2.1/PKG-INFO",
+          "contains": [
+            "Version: 3.2.1"
+          ]
+        }
+      ],
+      "required_paths": [
+        "winrt_windows_foundation-3.2.1/PKG-INFO"
+      ]
+    },
+    {
+      "component": "winrt-Windows.Foundation.Collections",
+      "filename": "winrt_windows_foundation_collections-3.2.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/ef/62/d21e3f1eeb8d47077887bbf0c3882c49277a84d8f98f7c12bda64d498a07/winrt_windows_foundation_collections-3.2.1.tar.gz",
+      "sha256": "0eff1ad0d8d763ad17e9e7bbd0c26a62b27215016393c05b09b046d6503ae6d5",
+      "size_bytes": 16043,
+      "top_level": "winrt_windows_foundation_collections-3.2.1",
+      "version_checks": [
+        {
+          "path": "winrt_windows_foundation_collections-3.2.1/PKG-INFO",
+          "contains": [
+            "Version: 3.2.1"
+          ]
+        }
+      ],
+      "required_paths": [
+        "winrt_windows_foundation_collections-3.2.1/PKG-INFO"
+      ]
+    },
+    {
+      "component": "winrt-Windows.Media",
+      "filename": "winrt_windows_media-3.2.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/3a/ef/8d1c260ec951fe6ce0bafdcf24d490dffe1e05f4f2148cfc1c81dd78e3f5/winrt_windows_media-3.2.1.tar.gz",
+      "sha256": "f833e1ef45c0ffbe60cb6a7d60af8cb925385fc600f86069d1eb9d784fd77f8b",
+      "size_bytes": 28856,
+      "top_level": "winrt_windows_media-3.2.1",
+      "version_checks": [
+        {
+          "path": "winrt_windows_media-3.2.1/PKG-INFO",
+          "contains": [
+            "Version: 3.2.1"
+          ]
+        }
+      ],
+      "required_paths": [
+        "winrt_windows_media-3.2.1/PKG-INFO"
+      ]
+    },
+    {
+      "component": "winrt-Windows.Media.Interop",
+      "filename": "winrt_windows_media_interop-3.2.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/45/57/cb67cceafab9f5dc36fa571e4924eac3ff33cb6c3090a673cc7022b41ac4/winrt_windows_media_interop-3.2.1.tar.gz",
+      "sha256": "f0b975333ab684ece01a73221141351ae21d96ea125e465121d63a2970757508",
+      "size_bytes": 3282,
+      "top_level": "winrt_windows_media_interop-3.2.1",
+      "version_checks": [
+        {
+          "path": "winrt_windows_media_interop-3.2.1/PKG-INFO",
+          "contains": [
+            "Version: 3.2.1"
+          ]
+        }
+      ],
+      "required_paths": [
+        "winrt_windows_media_interop-3.2.1/PKG-INFO"
+      ]
+    },
+    {
+      "component": "winrt-Windows.Storage.Streams",
+      "filename": "winrt_windows_storage_streams-3.2.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/00/50/f4488b07281566e3850fcae1021f0285c9653992f60a915e15567047db63/winrt_windows_storage_streams-3.2.1.tar.gz",
+      "sha256": "476f522722751eb0b571bc7802d85a82a3cae8b1cce66061e6e758f525e7b80f",
+      "size_bytes": 34335,
+      "top_level": "winrt_windows_storage_streams-3.2.1",
+      "version_checks": [
+        {
+          "path": "winrt_windows_storage_streams-3.2.1/PKG-INFO",
+          "contains": [
+            "Version: 3.2.1"
+          ]
+        }
+      ],
+      "required_paths": [
+        "winrt_windows_storage_streams-3.2.1/PKG-INFO"
+      ]
+    },
+    {
+      "component": "yt-dlp",
+      "filename": "yt_dlp-2026.12.12.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/70/4b/123639aafe53ea7809ab37f48ffbaaa455335aa519f48d1bc255119a684b/yt_dlp-2026.12.12.tar.gz",
+      "sha256": "972667be758bdcecc53a45bd8cadd16b90f36acc8d8e3678bda3edbb7fe44b0a",
+      "size_bytes": 3070558,
+      "top_level": "yt_dlp-2026.12.12",
+      "version_checks": [
+        {
+          "path": "yt_dlp-2026.12.12/PKG-INFO",
+          "contains": [
+            "Version: 2026.12.12"
+          ]
+        }
+      ],
+      "required_paths": [
+        "yt_dlp-2026.12.12/PKG-INFO"
+      ]
+    },
+    {
+      "component": "yt-dlp-ejs",
+      "filename": "yt_dlp_ejs-0.9.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/27/96/c5f49d5956321b53527da3081dba59f09b9485916e03208a66456045b734/yt_dlp_ejs-0.9.0.tar.gz",
+      "sha256": "2a2c83c142f2db31bb088bbd40eb29ea3cd4740d501d7d4d895a7d29f3582561",
+      "size_bytes": 48644,
+      "top_level": "yt_dlp_ejs-0.9.0",
+      "version_checks": [
+        {
+          "path": "yt_dlp_ejs-0.9.0/PKG-INFO",
+          "contains": [
+            "Version: 0.9.0"
+          ]
+        }
+      ],
+      "required_paths": [
+        "yt_dlp_ejs-0.9.0/PKG-INFO"
+      ]
+    },
+    {
+      "component": "V8",
+      "filename": "deno-v8-15.8.62.23.tar.gz",
+      "url": "https://codeload.github.com/denoland/v8/tar.gz/297f7771e10071f09a77a53b3d1955957e4ceca5",
+      "sha256": "816919a2b19628e952f1897fb3f341a788254bb53a2df3c579453f178f936c6e",
+      "size_bytes": 32195826,
+      "top_level": "v8-297f7771e10071f09a77a53b3d1955957e4ceca5",
+      "version_checks": [
+        {
+          "path": "v8-297f7771e10071f09a77a53b3d1955957e4ceca5/include/v8-version.h",
+          "contains": [
+            "V8_MAJOR_VERSION 15",
+            "V8_MINOR_VERSION 8",
+            "V8_BUILD_NUMBER 62",
+            "V8_PATCH_LEVEL 23"
+          ]
+        }
+      ],
+      "required_paths": [
+        "v8-297f7771e10071f09a77a53b3d1955957e4ceca5/include/v8-version.h"
+      ]
+    },
+    {
+      "component": "typescript",
+      "filename": "typescript-6.0.3.tar.gz",
+      "url": "https://registry.npmjs.org/typescript/-/typescript-6.0.3.tgz",
+      "sha256": "33cd0ee1beaa8c9e9d15a9da836c62ddea4c34a42d7c2d349dbc80d94165d22a",
+      "size_bytes": 4515854,
+      "top_level": "package",
+      "version_checks": [
+        {
+          "path": "package/package.json",
+          "contains": [
+            "\"version\": \"6.0.3\""
+          ]
+        }
+      ],
+      "required_paths": [
+        "package/package.json"
+      ]
+    },
+    {
+      "component": "astring",
+      "filename": "astring-1.9.0.tar.gz",
+      "url": "https://registry.npmjs.org/astring/-/astring-1.9.0.tgz",
+      "sha256": "422cca9707aca293e85eb54fdbbc5a0a167ad415236a325ff342e720e67afb49",
+      "size_bytes": 60574,
+      "top_level": "package",
+      "version_checks": [
+        {
+          "path": "package/package.json",
+          "contains": [
+            "\"version\": \"1.9.0\""
+          ]
+        }
+      ],
+      "required_paths": [
+        "package/package.json",
+        "package/LICENSE"
+      ]
+    },
+    {
+      "component": "meriyah",
+      "filename": "meriyah-7.4.2.tar.gz",
+      "url": "https://registry.npmjs.org/meriyah/-/meriyah-7.4.2.tgz",
+      "sha256": "83d65e631b29ae388523f0fc6d1525c5fec48efbdfdea66761812928736a28db",
+      "size_bytes": 245109,
+      "top_level": "package",
+      "version_checks": [
+        {
+          "path": "package/package.json",
+          "contains": [
+            "\"version\": \"7.4.2\""
+          ]
+        }
+      ],
+      "required_paths": [
+        "package/package.json",
+        "package/LICENSE.md"
+      ]
+    }
+  ]
+}

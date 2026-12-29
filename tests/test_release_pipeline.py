@@ -127,14 +127,18 @@ def test_central_release_version_and_lock_are_exact() -> None:
     assert RELEASE_CHANNEL == "development"
     requirements = release_common.exact_requirements()
     assert {
-        "PySide6": "6.11.1",
+        "PySide6_Addons": "6.12.1",
+        "PySide6_Essentials": "6.12.1",
+        "shiboken6": "6.12.1",
+        "urllib3": "2.8.1",
+        "certifi": "2026.11.20",
         "mutagen": "1.47.0",
         "musicbrainzngs": "0.7.1",
         "requests": "2.34.2",
-        "yt-dlp": "2026.8.19",
-        "yt-dlp-ejs": "0.8.0",
-        "deno": "2.9.5",
-        "brotli": "1.2.0",
+        "yt-dlp": "2026.12.12",
+        "yt-dlp-ejs": "0.9.0",
+        "deno": "2.9.10",
+        "brotli": "1.2.1",
         "pycryptodomex": "3.23.0",
         "websockets": "17.1",
         "pyinstaller": "6.21.0",

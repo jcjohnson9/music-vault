@@ -22,9 +22,10 @@ is the source of truth. Preserve originals, artwork and stable track identity;
 never infer deletion of desktop files from a change on the phone. Pairing
 is explicit and local. No cloud account or Internet-facing listener is required.
 
-Keep the existing search and navigation, editable queue, Windows media controls,
-favorites and history as the foundation. Review the actual moving Party Mode
-alternatives before choosing a final visual direction.
+The Listening Room, queue, Windows media controls, favorites, history and local
+Discovery form the desktop foundation. Party Mode includes both Light Ribbons
+and Glass, alongside the comet-to-crown effect. Complete the [internal desktop
+checks](CANDIDATE.md) before treating this line as a release candidate.
 
 ### Responsiveness acceptance criteria
 
