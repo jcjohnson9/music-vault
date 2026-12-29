@@ -75,7 +75,10 @@ location, additional profile or separate sensitive-data finding still fails.
 ## Internal portable use
 
 Extract the entire folder into an empty writable location. The marker keeps
-private data beside the EXE. Check first and second launch from elsewhere,
+private data beside the EXE. First use creates and verifies the blank library
+in a single transaction, avoiding a separate disk flush per table or index.
+An interrupted setup can be retried without a partial schema. This does not
+change existing libraries. Check first and second launch from elsewhere,
 in an isolated profile with no providers or secrets. No media, API credentials
 or external FFmpeg command-line executables are included. For normal source
 use, read `docs/ACQUISITION.md` and `docs/AUTHORIZED_USE.md`.

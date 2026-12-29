@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+
+import pytest
 
 from music_vault.core.db import CURRENT_SCHEMA_VERSION, MusicVaultDB
 
@@ -15,6 +18,51 @@ def test_empty_database_is_created_at_latest_schema(tmp_path: Path):
     }
     assert db.last_migration_backup is None
     db.close()
+
+
+def test_first_run_schema_is_atomic_through_final_verification(tmp_path, monkeypatch):
+    path = tmp_path / "blank.sqlite3"
+
+    def reject_setup(db):
+        assert db.conn.in_transaction
+        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+        assert "tracks" in db._table_names()
+        # A separate reader must not see even the first table yet.
+        with closing(sqlite3.connect(path)) as reader:
+            assert not reader.execute("SELECT name FROM sqlite_master").fetchall()
+        raise RuntimeError("simulated verification failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MusicVaultDB, "_verify_database_integrity", reject_setup)
+        with pytest.raises(RuntimeError, match="simulated verification failure"):
+            MusicVaultDB(path)
+    with closing(sqlite3.connect(path)) as reader:
+        assert not reader.execute("SELECT name FROM sqlite_master").fetchall()
+        assert reader.execute("PRAGMA user_version").fetchone()[0] == 0
+    with closing(MusicVaultDB(path)) as db:
+        assert db.initialized_new_database and not db.conn.in_transaction
+        assert db.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    with closing(MusicVaultDB(path)) as reopened:
+        assert not reopened.initialized_new_database and not reopened.migration_performed
+
+
+def test_first_run_does_not_seed_over_another_writer(tmp_path, monkeypatch):
+    path = tmp_path / "raced.sqlite3"
+    inspect = MusicVaultDB._table_names
+
+    def concurrent_setup(db):
+        tables = inspect(db)
+        if not db.conn.in_transaction:
+            with closing(sqlite3.connect(path)) as other:
+                other.execute("CREATE TABLE tracks (id INTEGER PRIMARY KEY)")
+        return tables
+
+    monkeypatch.setattr(MusicVaultDB, "_table_names", concurrent_setup)
+    with pytest.raises(RuntimeError, match="library changed during setup"):
+        MusicVaultDB(path)
+    with closing(sqlite3.connect(path)) as reader:
+        assert reader.execute("SELECT name FROM sqlite_master").fetchall() == [("tracks",)]
+        assert reader.execute("PRAGMA user_version").fetchone()[0] == 0
 
 
 def test_v0_migration_preserves_tracks_playlists_and_relationships(v0_database, tmp_path):
